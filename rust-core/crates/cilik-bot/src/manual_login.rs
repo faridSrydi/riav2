@@ -308,10 +308,23 @@ impl BotManager {
                 Ok(_) => {
                     let _ = self.db.remove_prem(done.user_id).await;
                     let _ = self.db.remove_revoked(done.user_id).await;
+                    let prefs = self.clients.get_prefixes(done.user_id);
+                    let raw_pfx = prefs
+                        .iter()
+                        .find(|p| !p.is_empty() && !p.eq_ignore_ascii_case("none"))
+                        .map(|s| s.as_str())
+                        .unwrap_or(if prefs.iter().any(|p| p.is_empty() || p.eq_ignore_ascii_case("none")) {
+                            ""
+                        } else {
+                            "!"
+                        });
+                    let pfx = escape_html(raw_pfx);
                     let _ = self
                         .send_html(
                             chat_id,
-                            "<b>Userbot berhasil diaktifkan.</b>\nKetik <code>.ping</code> atau <code>.help</code> untuk mulai menggunakan.",
+                            &format!(
+                                "<b>Userbot berhasil diaktifkan.</b>\nKetik <code>{pfx}ping</code> atau <code>{pfx}help</code> untuk mulai menggunakan."
+                            ),
                         )
                         .await;
                 }
@@ -339,8 +352,7 @@ impl BotManager {
                     .send_html(
                         chat_id,
                         &format!(
-                            "{}\n\nKirim alamat email aktif Anda untuk melanjutkan, atau ketik <code>/cancel</code>.",
-                            escape_html(&instruction_id)
+                            "{instruction_id}\n\nKirim alamat email aktif Anda untuk melanjutkan, atau ketik <code>/cancel</code>."
                         ),
                     )
                     .await;
@@ -361,8 +373,7 @@ impl BotManager {
                     .send_html(
                         chat_id,
                         &format!(
-                            "{}\n\nSilakan kirim kode OTP dengan spasi antar angka (contoh: <code>1 2 3 4 5</code>).{resend_note}\nKetik <code>/cancel</code> untuk batal.",
-                            escape_html(&instruction_id)
+                            "{instruction_id}\n\nSilakan kirim kode OTP dengan spasi antar angka (contoh: <code>1 2 3 4 5</code>).{resend_note}\nKetik <code>/cancel</code> untuk batal."
                         ),
                     )
                     .await;

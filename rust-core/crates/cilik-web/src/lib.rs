@@ -1154,11 +1154,27 @@ async fn finalize_new_userbot(
 
     let _ = st.db.remove_prem(completed.user_id).await;
     let _ = st.db.remove_revoked(completed.user_id).await;
+    let prefs = st.clients.get_prefixes(completed.user_id);
+    let raw_pfx = prefs
+        .iter()
+        .find(|p| !p.is_empty() && !p.eq_ignore_ascii_case("none"))
+        .map(|s| s.as_str())
+        .unwrap_or(if prefs.iter().any(|p| p.is_empty() || p.eq_ignore_ascii_case("none")) {
+            ""
+        } else {
+            "!"
+        });
+    let pfx = raw_pfx
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
     let _ = st
         .bot
         .send_html(
             completed.user_id,
-            "<b>Userbot berhasil diaktifkan.</b>\nKetik <code>.ping</code> atau <code>.help</code> untuk mulai menggunakan.",
+            &format!(
+                "<b>Userbot berhasil diaktifkan.</b>\nKetik <code>{pfx}ping</code> atau <code>{pfx}help</code> untuk mulai menggunakan."
+            ),
         )
         .await;
     Ok(())

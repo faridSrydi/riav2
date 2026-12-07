@@ -72,8 +72,13 @@ impl SentCodeDelivery {
         }
     }
 
-    /// Clear, accurate Indonesian guidance so users know EXACTLY where to look for their OTP.
+    /// Clear, accurate Indonesian guidance (safe HTML) so users know EXACTLY where to look for their OTP.
     pub fn indonesian_instruction(&self) -> String {
+        fn esc(s: &str) -> String {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        }
         match self {
             Self::App { length } => format!(
                 "📱 Kode OTP ({length} digit) telah dikirim ke <b>aplikasi Telegram</b> Anda (chat resmi Telegram). Jika tidak masuk, tekan tombol <b>Kirim Ulang OTP</b> setelah hitung mundur selesai."
@@ -89,19 +94,22 @@ impl SentCodeDelivery {
                 length,
                 ..
             } => format!(
-                "✉️ Kode OTP ({length} digit) telah dikirim ke <b>Email</b>: <code>{email_pattern}</code>.\nSilakan cek Inbox / Spam email tersebut lalu masukkan kodenya di sini."
+                "✉️ Kode OTP ({length} digit) telah dikirim ke <b>Email</b>: <code>{}</code>.\nSilakan cek Inbox / Spam email tersebut lalu masukkan kodenya di sini.",
+                esc(email_pattern)
             ),
             Self::SetupEmailRequired { .. } => {
                 "⚠️ Telegram meminta Anda <b>menghubungkan email login</b> terlebih dahulu.\nMasukkan alamat email aktif Anda di form ini untuk menerima kode verifikasi email, atau gunakan <b>Login via QR Code</b> agar langsung masuk tanpa OTP!".to_string()
             }
             Self::FragmentSms { url, length } => format!(
-                "🔐 Kode OTP ({length} digit) dikirim melalui <b>Fragment</b> ({url})."
+                "🔐 Kode OTP ({length} digit) dikirim melalui <b>Fragment</b> ({}).",
+                esc(url)
             ),
             Self::FlashCall { .. } | Self::MissedCall { .. } => {
                 "📞 Telegram mengirimkan panggilan verifikasi (Missed/Flash Call). Masukkan digit terakhir sesuai instruksi.".to_string()
             }
             Self::Other { description } => format!(
-                "ℹ️ Kode OTP dikirim melalui metode: <code>{description}</code>."
+                "ℹ️ Kode OTP dikirim melalui metode: <code>{}</code>.",
+                esc(description)
             ),
         }
     }
