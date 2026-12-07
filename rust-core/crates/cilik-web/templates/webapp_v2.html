@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Riaa Userbot V2</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      --bg: #0f172a; --card: rgba(30,41,59,.82); --border: #334155;
+      --text: #f8fafc; --muted: #94a3b8; --primary: #4f46e5;
+      --success: #10b981; --danger: #ef4444; --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg); color: var(--text);
+      min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px;
+    }
+    .card {
+      width: 100%; max-width: 430px; background: var(--card);
+      border: 1px solid var(--border); border-radius: 20px; padding: 24px;
+      box-shadow: 0 12px 32px rgba(0,0,0,.35);
+    }
+    h2 { font-size: 20px; margin-bottom: 4px; text-align: center; }
+    .sub { font-size: 13px; color: var(--muted); text-align: center; margin-bottom: 18px; }
+    .badge-box {
+      background: rgba(15,23,42,.55); border: 1px dashed var(--border);
+      border-radius: 12px; padding: 12px 14px; margin-bottom: 18px; font-size: 13px;
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .info-row {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    }
+    .info-key { color: var(--muted); }
+    .info-val { font-weight: 600; color: var(--text); text-align: right; word-break: break-word; }
+    .info-divider {
+      border-top: 1px solid rgba(51,65,85,.7); padding-top: 6px; margin-top: 2px;
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 16px; }
+    .tab {
+      padding: 10px; border-radius: 10px; border: 1px solid var(--border);
+      background: transparent; color: var(--muted); font-weight: 600; cursor: pointer;
+    }
+    .tab.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+    input {
+      width: 100%; padding: 11px 12px; border-radius: 10px;
+      border: 1px solid var(--border); background: #0f172a; color: var(--text); font-size: 14px;
+    }
+    button.btn {
+      width: 100%; margin-top: 12px; padding: 12px; border: none; border-radius: 12px;
+      background: var(--primary); color: #fff; font-weight: 700; font-size: 14px; cursor: pointer;
+    }
+    button.btn.secondary { background: #1e293b; border: 1px solid var(--border); }
+    button.btn:disabled { opacity: .5; cursor: not-allowed; }
+    .qr-wrap { text-align: center; padding: 14px; background: #fff; border-radius: 14px; margin: 12px auto; width: 230px; }
+    .qr-wrap img { width: 200px; height: 200px; display: block; margin: auto; }
+    .alert {
+      margin-top: 12px; padding: 11px 12px; border-radius: 10px; font-size: 13px; line-height: 1.45;
+      background: rgba(79,70,229,.15); border: 1px solid rgba(79,70,229,.4);
+    }
+    .alert.err { background: rgba(239,68,68,.15); border-color: rgba(239,68,68,.5); color: #fecaca; }
+    .alert.ok { background: rgba(16,185,129,.15); border-color: rgba(16,185,129,.5); color: #a7f3d0; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Riaa Userbot V2</h2>
+    <p class="sub">Pemasangan Userbot</p>
+
+    <div class="badge-box" id="userInfoBox">
+      <div class="info-row">
+        <span class="info-key">Nama</span>
+        <span class="info-val" id="nameLabel">Memuat...</span>
+      </div>
+      <div class="info-row">
+        <span class="info-key">ID</span>
+        <span class="info-val" id="idLabel">-</span>
+      </div>
+      <div class="info-divider">
+        <span id="planLabel">Plan: -</span>
+        <span id="expiryLabel">Exp: -</span>
+      </div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab active" id="tabPhone" onclick="switchTab('phone')">Nomor HP / OTP</button>
+      <button class="tab" id="tabQr" onclick="switchTab('qr')">QR Code</button>
+    </div>
+
+    <!-- TAB 1: PHONE / EMAIL OTP LOGIN -->
+    <div id="panelPhone">
+      <label>Nomor Telegram (contoh: 0812xxxx atau +62812xxxx)</label>
+      <input id="phoneInput" type="tel" placeholder="+6281234567890" />
+      <button class="btn" id="btnSendOtp" onclick="sendOtp()">Kirim Kode OTP</button>
+
+      <!-- Setup Email Step (SETUP_EMAIL_REQUIRED) -->
+      <div id="setupEmailStep" class="hidden">
+        <label>Alamat Email Aktif Anda</label>
+        <input id="emailInput" type="email" placeholder="nama@gmail.com" />
+        <button class="btn" onclick="sendSetupEmail()">Kirim Kode Verifikasi Email</button>
+        <label>Kode Verifikasi dari Email</label>
+        <input id="emailCodeInput" type="text" placeholder="123456" />
+        <button class="btn secondary" onclick="verifySetupEmail()">Verifikasi Email & Lanjut</button>
+      </div>
+
+      <!-- OTP Entry Step -->
+      <div id="otpStep" class="hidden">
+        <label>Masukkan Kode OTP</label>
+        <input id="otpInput" type="text" inputmode="numeric" placeholder="12345" />
+        <button class="btn" onclick="verifyOtp()">Verifikasi OTP</button>
+        <button class="btn secondary" id="btnResend" onclick="resendOtp()">Kirim Ulang OTP</button>
+      </div>
+    </div>
+
+    <!-- TAB 2: QR CODE LOGIN -->
+    <div id="panelQr" class="hidden">
+      <p class="sub" style="margin-bottom:8px;">
+        Buka <b>Telegram → Settings → Devices → Link Desktop Device</b> lalu pindai kode QR di bawah.
+      </p>
+      <div id="qrBox" class="qr-wrap hidden"><img id="qrImg" alt="QR Login" /></div>
+      <button class="btn" id="btnStartQr" onclick="startQr()">Buat Kode QR</button>
+    </div>
+
+    <!-- SHARED 2FA STEP -->
+    <div id="twoFaStep" class="hidden">
+      <label id="twoFaLabel">Kata Sandi Verifikasi Dua Langkah (2FA)</label>
+      <input id="twoFaInput" type="password" placeholder="Masukkan password 2FA" />
+      <button class="btn" onclick="verify2fa()">Konfirmasi 2FA & Aktifkan</button>
+    </div>
+
+    <div id="statusBox" class="alert hidden"></div>
+  </div>
+
+  <script>
+    const tg = window.Telegram && window.Telegram.WebApp;
+    if (tg) { tg.ready(); tg.expand(); }
+    const initData = tg ? tg.initData : "";
+    let qrTimer = null;
+
+    function showStatus(msg, kind = "") {
+      const box = document.getElementById("statusBox");
+      box.className = "alert " + kind;
+      box.innerHTML = msg;
+      box.classList.remove("hidden");
+    }
+
+    function switchTab(tab) {
+      document.getElementById("tabQr").classList.toggle("active", tab === "qr");
+      document.getElementById("tabPhone").classList.toggle("active", tab === "phone");
+      document.getElementById("panelQr").classList.toggle("hidden", tab !== "qr");
+      document.getElementById("panelPhone").classList.toggle("hidden", tab !== "phone");
+      if (tab !== "qr" && qrTimer) { clearInterval(qrTimer); qrTimer = null; }
+    }
+
+    async function postJson(url, body) {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData, ...body })
+      });
+      return res.json();
+    }
+
+    async function loadUserInfo() {
+      const r = await postJson("/api/webapp/user_info", {});
+      if (r.name) document.getElementById("nameLabel").textContent = r.name;
+      if (r.user_id) document.getElementById("idLabel").textContent = String(r.user_id);
+      if (!r.success) {
+        if (!r.name) document.getElementById("nameLabel").textContent = "-";
+        document.getElementById("planLabel").textContent = "Akses Belum Aktif";
+        document.getElementById("expiryLabel").textContent = "Exp: -";
+        showStatus(r.message, "err");
+        return;
+      }
+      document.getElementById("planLabel").textContent = "Plan: " + r.plan;
+      document.getElementById("expiryLabel").textContent = "Exp: " + r.expiry;
+    }
+
+    async function startQr() {
+      if (qrTimer) clearInterval(qrTimer);
+      showStatus("Membuat QR Code Telegram...");
+      const r = await postJson("/api/webapp/qr/start", {});
+      if (!r.success) return showStatus(r.message, "err");
+      if (r.data.status === "qr_pending") {
+        document.getElementById("qrImg").src = r.data.qr_data_url;
+        document.getElementById("qrBox").classList.remove("hidden");
+        showStatus("Silakan scan QR Code di atas dari aplikasi Telegram Anda...");
+        qrTimer = setInterval(pollQr, 3000);
+      }
+    }
+
+    async function pollQr() {
+      const r = await postJson("/api/webapp/qr/poll", {});
+      if (!r.success) { clearInterval(qrTimer); return showStatus(r.message, "err"); }
+      const d = r.data;
+      if (d.status === "qr_pending") {
+        document.getElementById("qrImg").src = d.qr_data_url;
+      } else if (d.status === "password_required") {
+        clearInterval(qrTimer);
+        document.getElementById("twoFaStep").classList.remove("hidden");
+        if (d.hint) document.getElementById("twoFaLabel").textContent = "Password 2FA (Hint: " + d.hint + ")";
+        showStatus("Scan berhasil! Masukkan kata sandi 2FA Anda.");
+      } else if (d.status === "authorized") {
+        clearInterval(qrTimer);
+        showStatus("Login berhasil. Userbot Anda telah diaktifkan.", "ok");
+      }
+    }
+
+    async function sendOtp() {
+      const phone_number = document.getElementById("phoneInput").value;
+      showStatus("Mengirim permintaan kode OTP...");
+      const r = await postJson("/api/webapp/otp/send", { phone_number });
+      if (!r.success) return showStatus(r.message, "err");
+      handleOtpOutcome(r.data);
+    }
+
+    function handleOtpOutcome(d) {
+      if (d.status === "code_sent") {
+        showStatus(d.instruction_id);
+        if (d.delivery && d.delivery.type === "setup_email_required") {
+          document.getElementById("setupEmailStep").classList.remove("hidden");
+          document.getElementById("otpStep").classList.add("hidden");
+        } else {
+          document.getElementById("setupEmailStep").classList.add("hidden");
+          document.getElementById("otpStep").classList.remove("hidden");
+          document.getElementById("btnResend").disabled = !d.can_resend;
+        }
+      }
+    }
+
+    async function resendOtp() {
+      showStatus("Meminta Telegram mengirim ulang kode ke jalur berikutnya...");
+      const r = await postJson("/api/webapp/otp/resend", {});
+      if (!r.success) return showStatus(r.message, "err");
+      handleOtpOutcome(r.data);
+    }
+
+    async function sendSetupEmail() {
+      const email = document.getElementById("emailInput").value;
+      const r = await postJson("/api/webapp/otp/setup_email", { email });
+      if (!r.success) return showStatus(r.message, "err");
+      showStatus("✉️ Kode verifikasi dikirim ke email " + r.data.email_pattern + ". Cek Inbox/Spam!");
+    }
+
+    async function verifySetupEmail() {
+      const code = document.getElementById("emailCodeInput").value;
+      const r = await postJson("/api/webapp/otp/verify_setup_email", { code });
+      if (!r.success) return showStatus(r.message, "err");
+      handleOtpOutcome(r.data);
+    }
+
+    async function verifyOtp() {
+      const code = document.getElementById("otpInput").value;
+      showStatus("Memverifikasi kode OTP...");
+      const r = await postJson("/api/webapp/otp/verify", { code });
+      if (!r.success) return showStatus(r.message, "err");
+      if (r.data.status === "password_required") {
+        document.getElementById("twoFaStep").classList.remove("hidden");
+        showStatus("Akun menggunakan verifikasi dua langkah (2FA). Silakan masukkan kata sandi 2FA Anda.");
+      } else if (r.data.status === "authorized") {
+        showStatus("Userbot berhasil diaktifkan.", "ok");
+      }
+    }
+
+    async function verify2fa() {
+      const password = document.getElementById("twoFaInput").value;
+      showStatus("Memverifikasi 2FA...");
+      const r = await postJson("/api/webapp/2fa/verify", { password });
+      if (!r.success) return showStatus(r.message, "err");
+      showStatus("Verifikasi berhasil. Userbot Anda telah diaktifkan.", "ok");
+    }
+
+    loadUserInfo();
+  </script>
+</body>
+</html>

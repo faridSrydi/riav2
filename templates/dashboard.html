@@ -1,0 +1,3275 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Riaa Userbot V2 — Admin Portal</title>
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Inter:wght@400;500;600&family=Fira+Code:wght@400;500&display=swap" rel="stylesheet">
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.css">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+    <style>
+        :root {
+            --primary: #2563eb;
+            --primary-hover: #1d4ed8;
+            --primary-soft: #dbeafe;
+            --sky: #0284c7;
+            --sky-soft: #e0f2fe;
+            --cyan: #0ea5e9;
+            --success: #10b981;
+            --success-soft: #d1fae5;
+            --warning: #f59e0b;
+            --warning-soft: #fef3c7;
+            --danger: #ef4444;
+            --danger-soft: #fee2e2;
+            --dark: #0f172a;
+            --muted: #64748b;
+            --bg-body: #f0f6ff;
+            --border: #dbeafe;
+        }
+        * { box-sizing: border-box; }
+        body {
+            font-family: 'Inter', sans-serif;
+            background: var(--bg-body);
+            color: var(--dark);
+            margin: 0;
+            overflow-x: hidden;
+        }
+        h1,h2,h3,h4,h5,h6,.brand-title {
+            font-family: 'Plus Jakarta Sans', sans-serif;
+            font-weight: 700;
+        }
+
+        /* Sidebar */
+        .app-shell { display: flex; min-height: 100vh; }
+        #sidebar {
+            width: 248px;
+            background: #ffffff;
+            border-right: 1px solid var(--border);
+            position: fixed;
+            top: 0; bottom: 0; left: 0;
+            display: flex;
+            flex-direction: column;
+            z-index: 1040;
+            transition: transform 0.25s ease;
+        }
+        .sidebar-brand {
+            padding: 18px 20px;
+            border-bottom: 1px solid #eff6ff;
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+        .brand-logo {
+            width: 40px; height: 40px;
+            border-radius: 12px;
+            background: linear-gradient(135deg, #2563eb, #0ea5e9);
+            color: #fff;
+            display: flex; align-items: center; justify-content: center;
+            font-size: 20px;
+            box-shadow: 0 6px 16px rgba(37, 99, 235, 0.25);
+        }
+        .sidebar-nav {
+            padding: 14px 12px;
+            flex: 1;
+            overflow-y: auto;
+        }
+        .nav-section-label {
+            font-size: 10.5px;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.7px;
+            color: #94a3b8;
+            padding: 10px 12px 6px;
+        }
+        .sidebar-nav .nav-link {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 10px 14px;
+            border-radius: 10px;
+            color: #475569;
+            font-family: 'Plus Jakarta Sans', sans-serif;
+            font-size: 13.5px;
+            font-weight: 600;
+            margin-bottom: 4px;
+            cursor: pointer;
+            transition: all 0.18s;
+            text-decoration: none;
+        }
+        .sidebar-nav .nav-link:hover {
+            background: #eff6ff;
+            color: var(--primary);
+        }
+        .sidebar-nav .nav-link.active {
+            background: linear-gradient(135deg, #2563eb, #0284c7);
+            color: #ffffff;
+            box-shadow: 0 6px 14px rgba(37, 99, 235, 0.22);
+        }
+        .sidebar-footer {
+            padding: 14px 16px;
+            border-top: 1px solid #eff6ff;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+        }
+
+        /* Main Area */
+        #main {
+            flex: 1;
+            margin-left: 248px;
+            padding: 22px 24px 40px;
+            min-width: 0;
+        }
+        .mobile-topbar {
+            display: none;
+            background: #ffffff;
+            border-bottom: 1px solid var(--border);
+            padding: 12px 16px;
+            position: sticky;
+            top: 0;
+            z-index: 1020;
+            align-items: center;
+            justify-content: space-between;
+        }
+        .sidebar-backdrop {
+            display: none;
+            position: fixed;
+            inset: 0;
+            background: rgba(15, 23, 42, 0.45);
+            z-index: 1035;
+        }
+        .sidebar-backdrop.show { display: block; }
+
+        /* Cards & Badges */
+        .card-panel {
+            background: #ffffff;
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            padding: 18px;
+            box-shadow: 0 4px 16px rgba(37, 99, 235, 0.04);
+        }
+        .kpi-card {
+            background: #ffffff;
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            padding: 16px 18px;
+            box-shadow: 0 4px 16px rgba(37, 99, 235, 0.04);
+            height: 100%;
+        }
+        .kpi-icon {
+            width: 42px; height: 42px;
+            border-radius: 12px;
+            display: flex; align-items: center; justify-content: center;
+            font-size: 19px;
+            flex-shrink: 0;
+        }
+        .bg-blue-soft { background: var(--primary-soft); color: var(--primary); }
+        .bg-sky-soft { background: var(--sky-soft); color: var(--sky); }
+        .bg-green-soft { background: var(--success-soft); color: var(--success); }
+        .bg-amber-soft { background: var(--warning-soft); color: var(--warning); }
+        .bg-red-soft { background: var(--danger-soft); color: var(--danger); }
+
+        .btn-blue {
+            background: linear-gradient(135deg, #2563eb, #0284c7);
+            border: none;
+            color: #fff;
+            font-weight: 600;
+            border-radius: 10px;
+        }
+        .btn-blue:hover {
+            background: linear-gradient(135deg, #1d4ed8, #0369a1);
+            color: #fff;
+        }
+        .btn-outline-blue {
+            border: 1.5px solid #93c5fd;
+            color: var(--primary);
+            background: #eff6ff;
+            font-weight: 600;
+            border-radius: 10px;
+        }
+        .btn-outline-blue:hover {
+            background: var(--primary);
+            border-color: var(--primary);
+            color: #fff;
+        }
+        .status-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 10px;
+            border-radius: 999px;
+            font-size: 12px;
+            font-weight: 600;
+        }
+        .pill-online { background: var(--success-soft); color: #047857; }
+        .pill-offline { background: var(--danger-soft); color: #b91c1c; }
+        .pill-blue { background: var(--primary-soft); color: #1d4ed8; }
+        .pill-sky { background: var(--sky-soft); color: #0369a1; }
+        .pill-gray { background: #f1f5f9; color: #475569; }
+
+        .chart-box {
+            position: relative;
+            height: 260px;
+            width: 100%;
+        }
+        .chart-box-tall {
+            position: relative;
+            height: 310px;
+            width: 100%;
+        }
+
+        /* Table */
+        .table thead th {
+            font-family: 'Plus Jakarta Sans', sans-serif;
+            font-size: 11.5px;
+            text-transform: uppercase;
+            letter-spacing: 0.4px;
+            color: var(--muted);
+            background: #f8fbff;
+            border-bottom: 1px solid var(--border);
+            white-space: nowrap;
+        }
+        .table tbody td {
+            vertical-align: middle;
+            font-size: 13.5px;
+            border-color: #eff6ff;
+        }
+        .table-hover tbody tr:hover {
+            background: #f8fbff;
+        }
+
+        /* Console Terminal */
+        .terminal-box {
+            background: #0b192c;
+            color: #dbeafe;
+            font-family: 'Fira Code', monospace;
+            font-size: 12px;
+            line-height: 1.55;
+            border-radius: 12px;
+            padding: 14px;
+            height: 460px;
+            overflow-y: auto;
+            border: 1px solid #1e3a5f;
+        }
+        .log-line { word-break: break-word; padding: 2px 0; border-bottom: 1px solid rgba(56, 189, 248, 0.08); font-size: 11.8px; }
+        .log-err { color: #fca5a5; }
+        .log-warn { color: #fde68a; }
+        .log-info { color: #7dd3fc; }
+        .log-sys { color: #6ee7b7; font-weight: 600; }
+        .log-dbg { color: #94a3b8; }
+
+        .tab-pane-custom { display: none; }
+        .tab-pane-custom.active { display: block; }
+
+        .toast-container-fixed {
+            position: fixed;
+            bottom: 20px;
+            right: 20px;
+            z-index: 2000;
+            max-width: 360px;
+        }
+
+        @media (max-width: 991.98px) {
+            #sidebar { transform: translateX(-100%); }
+            #sidebar.open { transform: translateX(0); }
+            #main { margin-left: 0; padding: 12px 10px 28px; }
+            .mobile-topbar { display: flex; }
+        }
+
+        @media (max-width: 767.98px) {
+            body { font-size: 12.5px; }
+            #pageTitle { font-size: 1.02rem !important; }
+            #pageSubtitle { font-size: 11px !important; }
+            .mobile-topbar .brand-title { font-size: 14px !important; }
+            h4, .fs-4 { font-size: 1.08rem !important; }
+            h5, .fs-5 { font-size: 0.96rem !important; }
+            h6, .fs-6 { font-size: 0.86rem !important; }
+            .small, small { font-size: 11px !important; }
+            .card-panel, .kpi-card { padding: 12px !important; border-radius: 12px; }
+            .sidebar-nav .nav-link { font-size: 12.5px; padding: 8px 12px; }
+            .nav-section-label { font-size: 9.5px; }
+            .table thead th { font-size: 10px; padding: 7px 6px; }
+            .table tbody td { font-size: 11.8px; padding: 7px 6px; }
+            .status-pill { font-size: 10.5px; padding: 2.5px 8px; gap: 4px; }
+            .btn, .btn-sm, .form-control, .form-select, .input-group-text { font-size: 12px !important; }
+            .terminal-box { font-size: 10.8px; height: 380px; padding: 10px; }
+            .log-line { font-size: 10.6px; }
+            .chart-box { height: 220px; }
+            .chart-box-tall { height: 255px; }
+        }
+    </style>
+</head>
+<body>
+
+<!-- Mobile Topbar -->
+<div class="mobile-topbar">
+    <div class="d-flex align-items-center gap-2">
+        <button class="btn btn-outline-blue btn-sm px-2 py-1" onclick="toggleSidebar()"><i class="bi bi-list fs-5"></i></button>
+        <span class="brand-title text-primary fs-6">Riaa Admin Portal</span>
+    </div>
+    <button class="btn btn-blue btn-sm" onclick="refreshAll()"><i class="bi bi-arrow-clockwise"></i></button>
+</div>
+<div id="sidebarBackdrop" class="sidebar-backdrop" onclick="toggleSidebar(false)"></div>
+
+<div class="app-shell">
+    <!-- Sidebar -->
+    <aside id="sidebar">
+        <div>
+            <div class="sidebar-brand">
+                <div class="brand-logo"><i class="bi bi-cpu-fill"></i></div>
+                <div>
+                    <div class="brand-title text-dark" style="font-size:15px;">Riaa V2 Admin</div>
+                    <div class="text-muted" style="font-size:11px;">Control &amp; Monitoring</div>
+                </div>
+            </div>
+            <nav class="sidebar-nav">
+                <div class="nav-section-label">Utama</div>
+                <a class="nav-link active" data-tab="overview" onclick="switchTab('overview')"><i class="bi bi-grid-1x2-fill"></i> Overview</a>
+                <a class="nav-link" data-tab="analytics" onclick="switchTab('analytics')"><i class="bi bi-pie-chart-fill"></i> Grafik &amp; Analitik</a>
+
+                <div class="nav-section-label">Penjualan &amp; Seller</div>
+                <a class="nav-link" data-tab="sales-sellers" onclick="switchTab('sales-sellers')"><i class="bi bi-shop"></i> Penjualan Seller</a>
+                <a class="nav-link" data-tab="sales-monthly" onclick="switchTab('sales-monthly')"><i class="bi bi-calendar3"></i> Statistik Bulanan</a>
+                <a class="nav-link" data-tab="sales-prices" onclick="switchTab('sales-prices')"><i class="bi bi-tags-fill"></i> Harga Plan</a>
+
+                <div class="nav-section-label">Manajemen</div>
+                <a class="nav-link" data-tab="clients" onclick="switchTab('clients')"><i class="bi bi-people-fill"></i> Manajemen Client</a>
+                <a class="nav-link" data-tab="prem" onclick="switchTab('prem')"><i class="bi bi-patch-check-fill"></i> Akses Prem &amp; Revoked</a>
+                <a class="nav-link" data-tab="broadcast" onclick="switchTab('broadcast')"><i class="bi bi-megaphone-fill"></i> Broadcast &amp; DM</a>
+                <a class="nav-link" data-tab="suggestions" onclick="switchTab('suggestions')"><i class="bi bi-chat-left-dots-fill"></i> Kotak Saran</a>
+
+                <div class="nav-section-label">Sistem</div>
+                <a class="nav-link" data-tab="logs" onclick="switchTab('logs')"><i class="bi bi-terminal-fill"></i> Live Console</a>
+            </nav>
+        </div>
+        <div class="sidebar-footer">
+            <div class="d-flex align-items-center gap-2">
+                <div class="kpi-icon bg-blue-soft" style="width:34px;height:34px;font-size:15px;"><i class="bi bi-person-badge-fill"></i></div>
+                <div>
+                    <div class="fw-semibold" style="font-size:12.5px;">Owner</div>
+                    <div class="text-muted" style="font-size:11px;" id="sbUptime">Uptime: -</div>
+                </div>
+            </div>
+            <button class="btn btn-sm btn-outline-danger rounded-3" title="Keluar" onclick="logout()"><i class="bi bi-box-arrow-right"></i></button>
+        </div>
+    </aside>
+
+    <!-- Main Content -->
+    <main id="main">
+        <!-- Header -->
+        <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+            <div>
+                <h4 class="mb-0" id="pageTitle">Overview Server &amp; Userbot</h4>
+                <div class="text-muted" style="font-size:12.5px;" id="pageSubtitle">Monitoring real-time client, resource VPS, dan layanan aktif</div>
+            </div>
+            <div class="d-flex align-items-center gap-2 flex-wrap">
+                <button class="btn btn-outline-blue btn-sm" onclick="openActivateModal()"><i class="bi bi-person-plus-fill me-1"></i> Aktivasi Paket</button>
+                <button class="btn btn-blue btn-sm" onclick="refreshAll()"><i class="bi bi-arrow-clockwise me-1"></i> Refresh</button>
+            </div>
+        </div>
+
+        <!-- ==================== TAB 1: OVERVIEW ==================== -->
+        <section id="tab-overview" class="tab-pane-custom active">
+            <!-- KPI Row -->
+            <div class="row g-3 mb-3">
+                <div class="col-6 col-xl-3">
+                    <div class="kpi-card">
+                        <div class="d-flex justify-content-between align-items-start mb-2">
+                            <div>
+                                <div class="text-muted small fw-semibold">Client Online</div>
+                                <div class="fs-4 fw-bold text-primary" id="kpiClients">0 / 0</div>
+                            </div>
+                            <div class="kpi-icon bg-blue-soft"><i class="bi bi-robot"></i></div>
+                        </div>
+                        <div class="small text-muted">Prem: <b id="kpiPrem">0</b> • Revoked: <b id="kpiRevoked">0</b></div>
+                    </div>
+                </div>
+                <div class="col-6 col-xl-3">
+                    <div class="kpi-card">
+                        <div class="d-flex justify-content-between align-items-start mb-2">
+                            <div>
+                                <div class="text-muted small fw-semibold">RAM VPS</div>
+                                <div class="fs-4 fw-bold text-dark" id="kpiRam">0%</div>
+                            </div>
+                            <div class="kpi-icon bg-sky-soft"><i class="bi bi-memory"></i></div>
+                        </div>
+                        <div class="progress mb-1" style="height:6px;"><div id="barRam" class="progress-bar bg-primary" style="width:0%"></div></div>
+                        <div class="small text-muted" id="kpiRamDetail">0 / 0 GB • Bot: 0 MB</div>
+                    </div>
+                </div>
+                <div class="col-6 col-xl-3">
+                    <div class="kpi-card">
+                        <div class="d-flex justify-content-between align-items-start mb-2">
+                            <div>
+                                <div class="text-muted small fw-semibold">CPU Load</div>
+                                <div class="fs-4 fw-bold text-dark" id="kpiCpu">0%</div>
+                            </div>
+                            <div class="kpi-icon bg-green-soft"><i class="bi bi-cpu"></i></div>
+                        </div>
+                        <div class="progress mb-1" style="height:6px;"><div id="barCpu" class="progress-bar bg-info" style="width:0%"></div></div>
+                        <div class="small text-muted" id="kpiCpuDetail">0 vCPU • Load: -</div>
+                    </div>
+                </div>
+                <div class="col-6 col-xl-3">
+                    <div class="kpi-card">
+                        <div class="d-flex justify-content-between align-items-start mb-2">
+                            <div>
+                                <div class="text-muted small fw-semibold">Disk (/)</div>
+                                <div class="fs-4 fw-bold text-dark" id="kpiDisk">0%</div>
+                            </div>
+                            <div class="kpi-icon bg-amber-soft"><i class="bi bi-hdd-fill"></i></div>
+                        </div>
+                        <div class="progress mb-1" style="height:6px;"><div id="barDisk" class="progress-bar bg-primary" style="width:0%"></div></div>
+                        <div class="small text-muted" id="kpiDiskDetail">0 / 0 GB • Sisa: 0 GB</div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Service Health + Quick Actions -->
+            <div class="row g-3 mb-3">
+                <div class="col-lg-7">
+                    <div class="card-panel h-100">
+                        <div class="d-flex justify-content-between align-items-center mb-3">
+                            <h6 class="mb-0"><i class="bi bi-activity text-primary me-1"></i> Status Layanan &amp; Server</h6>
+                            <span class="badge bg-primary-subtle text-primary rounded-pill" id="sysOs">-</span>
+                        </div>
+                        <div class="d-flex flex-wrap gap-2 mb-3">
+                            <span class="status-pill pill-gray" id="pillMongo"><i class="bi bi-database"></i> MongoDB: -</span>
+                            <span class="status-pill pill-gray" id="pillRedis"><i class="bi bi-lightning-charge"></i> Redis: -</span>
+                            <span class="status-pill pill-gray" id="pillVc"><i class="bi bi-mic-fill"></i> VC Sidecar: -</span>
+                            <span class="status-pill pill-blue" id="pillCalls"><i class="bi bi-telephone-fill"></i> VC Call: 0</span>
+                        </div>
+                        <div class="row g-2 small">
+                            <div class="col-sm-6">
+                                <div class="p-2 rounded-3" style="background:#f8fbff;border:1px solid #dbeafe;">
+                                    <div class="text-muted">Uptime Bot</div>
+                                    <div class="fw-bold text-dark" id="ovBotUptime">-</div>
+                                </div>
+                            </div>
+                            <div class="col-sm-6">
+                                <div class="p-2 rounded-3" style="background:#f8fbff;border:1px solid #dbeafe;">
+                                    <div class="text-muted">Uptime VPS</div>
+                                    <div class="fw-bold text-dark" id="ovHostUptime">-</div>
+                                </div>
+                            </div>
+                            <div class="col-12">
+                                <div class="p-2 rounded-3 d-flex justify-content-between align-items-center gap-2" style="background:#f8fbff;border:1px solid #dbeafe;">
+                                    <div class="text-truncate">
+                                        <span class="text-muted">Portal URL: </span>
+                                        <code id="ovTunnelUrl">-</code>
+                                    </div>
+                                    <button class="btn btn-sm btn-outline-blue py-0 px-2" onclick="copyTunnelUrl()"><i class="bi bi-clipboard"></i></button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div class="col-lg-5">
+                    <div class="card-panel h-100">
+                        <h6 class="mb-3"><i class="bi bi-lightning-fill text-primary me-1"></i> Aksi Cepat Admin</h6>
+                        <div class="d-grid gap-2">
+                            <button class="btn btn-blue btn-sm text-start py-2 px-3" onclick="openActivateModal()">
+                                <i class="bi bi-person-check-fill me-2"></i> Aktivasi Paket User (Riaa / Riaa Pro)
+                            </button>
+                            <button class="btn btn-outline-blue btn-sm text-start py-2 px-3" onclick="bulkRestart('offline')">
+                                <i class="bi bi-play-circle-fill me-2"></i> Start Semua Client yang Offline
+                            </button>
+                            <button class="btn btn-outline-blue btn-sm text-start py-2 px-3" onclick="bulkRestart('all')">
+                                <i class="bi bi-arrow-repeat me-2"></i> Restart Seluruh Client Userbot
+                            </button>
+                            <button class="btn btn-outline-blue btn-sm text-start py-2 px-3" onclick="switchTab('analytics')">
+                                <i class="bi bi-pie-chart-fill me-2"></i> Buka Halaman Grafik Lingkaran &amp; Batang
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Overview Quick Charts -->
+            <div class="row g-3">
+                <div class="col-lg-5">
+                    <div class="card-panel">
+                        <h6 class="mb-3"><i class="bi bi-pie-chart-fill text-primary me-1"></i> Ringkasan Paket Userbot</h6>
+                        <div class="chart-box"><canvas id="ovChartPlan"></canvas></div>
+                    </div>
+                </div>
+                <div class="col-lg-7">
+                    <div class="card-panel">
+                        <h6 class="mb-3"><i class="bi bi-bar-chart-fill text-primary me-1"></i> Ringkasan Beban Server (%)</h6>
+                        <div class="chart-box"><canvas id="ovChartRes"></canvas></div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- ==================== TAB 2: ANALYTICS & GRAFIK ==================== -->
+        <section id="tab-analytics" class="tab-pane-custom">
+            <div class="row g-3 mb-3">
+                <div class="col-md-6 col-xl-4">
+                    <div class="card-panel">
+                        <h6 class="mb-1"><i class="bi bi-pie-chart-fill text-primary me-1"></i> Distribusi Paket</h6>
+                        <div class="text-muted small mb-3">Perbandingan paket Riaa vs Riaa Pro (Diagram Lingkaran)</div>
+                        <div class="chart-box"><canvas id="chartPiePlan"></canvas></div>
+                    </div>
+                </div>
+                <div class="col-md-6 col-xl-4">
+                    <div class="card-panel">
+                        <h6 class="mb-1"><i class="bi bi-circle-half text-primary me-1"></i> Status Client</h6>
+                        <div class="text-muted small mb-3">Proporsi Client Online, Offline &amp; Revoked (Diagram Lingkaran)</div>
+                        <div class="chart-box"><canvas id="chartPieStatus"></canvas></div>
+                    </div>
+                </div>
+                <div class="col-md-12 col-xl-4">
+                    <div class="card-panel">
+                        <h6 class="mb-1"><i class="bi bi-disc-fill text-primary me-1"></i> Pemakaian RAM VPS</h6>
+                        <div class="text-muted small mb-3">RAM Terpakai vs Tersedia dalam GB (Diagram Lingkaran)</div>
+                        <div class="chart-box"><canvas id="chartPieRam"></canvas></div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="row g-3 mb-3">
+                <div class="col-lg-7">
+                    <div class="card-panel">
+                        <h6 class="mb-1"><i class="bi bi-bar-chart-steps text-primary me-1"></i> Top 15 Perintah Populer</h6>
+                        <div class="text-muted small mb-3">Perintah userbot yang paling sering digunakan (Diagram Batang)</div>
+                        <div class="chart-box-tall"><canvas id="chartBarCommands"></canvas></div>
+                    </div>
+                </div>
+                <div class="col-lg-5">
+                    <div class="card-panel">
+                        <h6 class="mb-1"><i class="bi bi-puzzle-fill text-primary me-1"></i> Distribusi Plugin / Modul Populer</h6>
+                        <div class="text-muted small mb-3">Proporsi pemakaian per kategori plugin (Diagram Lingkaran)</div>
+                        <div class="chart-box-tall"><canvas id="chartPiePlugins"></canvas></div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Daftar Lengkap Command & Plugin Paling Sering Dipakai -->
+            <div class="card-panel mb-3">
+                <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+                    <div>
+                        <h6 class="mb-0"><i class="bi bi-list-ol text-primary me-1"></i> Statistik Daftar Command &amp; Plugin Populer</h6>
+                        <div class="small text-muted">
+                            Total Eksekusi: <b id="cmdStatTotal">0</b> • Command Aktif: <b id="cmdStatUniq">0</b> • Plugin Terpopuler: <b id="cmdStatTopPlugin">-</b>
+                        </div>
+                    </div>
+                    <div class="d-flex gap-2 align-items-center flex-wrap">
+                        <input type="text" id="cmdStatSearch" class="form-control form-control-sm rounded-3" style="width:190px;" placeholder="Cari command / plugin..." oninput="renderCmdPluginTables()">
+                        <div class="btn-group btn-group-sm" role="group">
+                            <button class="btn btn-outline-blue active" id="btnRankCmds" onclick="switchCmdRankTab('cmds')"><i class="bi bi-terminal me-1"></i> Daftar Command</button>
+                            <button class="btn btn-outline-blue" id="btnRankPlugins" onclick="switchCmdRankTab('plugins')"><i class="bi bi-puzzle me-1"></i> Daftar Plugin</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div id="paneRankCmds" class="table-responsive" style="max-height:380px;overflow-y:auto;">
+                    <table class="table table-hover align-middle mb-0">
+                        <thead>
+                            <tr>
+                                <th style="width:70px;">Rank</th>
+                                <th>Command</th>
+                                <th>Plugin / Modul</th>
+                                <th style="width:120px;">Total Dipakai</th>
+                                <th style="width:220px;">Proporsi</th>
+                            </tr>
+                        </thead>
+                        <tbody id="topCmdsTbody">
+                            <tr><td colspan="5" class="text-center text-muted py-4">Memuat statistik command...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+
+                <div id="paneRankPlugins" class="table-responsive d-none" style="max-height:380px;overflow-y:auto;">
+                    <table class="table table-hover align-middle mb-0">
+                        <thead>
+                            <tr>
+                                <th style="width:70px;">Rank</th>
+                                <th>Nama Plugin / Modul</th>
+                                <th style="width:140px;">Command Aktif</th>
+                                <th style="width:130px;">Total Dipakai</th>
+                                <th style="width:220px;">Proporsi</th>
+                            </tr>
+                        </thead>
+                        <tbody id="topPluginsTbody">
+                            <tr><td colspan="5" class="text-center text-muted py-4">Memuat statistik plugin...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div class="row g-3 mb-3">
+                <div class="col-lg-5">
+                    <div class="card-panel">
+                        <h6 class="mb-1"><i class="bi bi-calendar2-range-fill text-primary me-1"></i> Sisa Masa Aktif Client</h6>
+                        <div class="text-muted small mb-3">Distribusi masa berlaku akun userbot (Diagram Batang)</div>
+                        <div class="chart-box"><canvas id="chartBarExpiry"></canvas></div>
+                    </div>
+                </div>
+                <div class="col-lg-3">
+                    <div class="card-panel">
+                        <h6 class="mb-1"><i class="bi bi-hdd-stack-fill text-primary me-1"></i> Pemakaian Disk (/)</h6>
+                        <div class="text-muted small mb-3">Disk Terpakai vs Tersedia (GB)</div>
+                        <div class="chart-box"><canvas id="chartPieDisk"></canvas></div>
+                    </div>
+                </div>
+                <div class="col-lg-4">
+                    <div class="card-panel">
+                        <h6 class="mb-1"><i class="bi bi-speedometer2 text-primary me-1"></i> Beban Resource Server</h6>
+                        <div class="text-muted small mb-3">Persentase CPU, RAM, dan Disk</div>
+                        <div class="chart-box"><canvas id="chartBarResources"></canvas></div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- ==================== TAB 3: MANAJEMEN CLIENT ==================== -->
+        <section id="tab-clients" class="tab-pane-custom">
+            <div class="card-panel">
+                <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+                    <div class="d-flex gap-2 flex-wrap align-items-center">
+                        <input type="text" id="clientSearch" class="form-control form-control-sm" style="width:200px;border-radius:10px;" placeholder="Cari User ID..." oninput="renderClientsTable()">
+                        <div class="btn-group btn-group-sm" role="group">
+                            <button class="btn btn-outline-blue active" onclick="setClientFilter('all', this)">Semua</button>
+                            <button class="btn btn-outline-blue" onclick="setClientFilter('online', this)">Online</button>
+                            <button class="btn btn-outline-blue" onclick="setClientFilter('offline', this)">Offline</button>
+                            <button class="btn btn-outline-blue" onclick="setClientFilter('pro', this)">Pro</button>
+                            <button class="btn btn-outline-blue" onclick="setClientFilter('expired', this)">Expired</button>
+                        </div>
+                    </div>
+                    <div class="d-flex gap-2">
+                        <button class="btn btn-outline-blue btn-sm" onclick="openAddSessionModal()"><i class="bi bi-plus-lg me-1"></i> Session Manual</button>
+                        <button class="btn btn-blue btn-sm" onclick="openActivateModal()"><i class="bi bi-person-plus-fill me-1"></i> Aktivasi User</button>
+                    </div>
+                </div>
+                <div class="table-responsive">
+                    <table class="table table-hover align-middle mb-0">
+                        <thead>
+                            <tr>
+                                <th>User ID</th>
+                                <th>Status</th>
+                                <th>Paket</th>
+                                <th>Masa Aktif (WIB)</th>
+                                <th class="text-end">Aksi</th>
+                            </tr>
+                        </thead>
+                        <tbody id="clientsTbody">
+                            <tr><td colspan="5" class="text-center text-muted py-4">Memuat data client...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+
+        <!-- ==================== TAB 4: PREM & REVOKED ==================== -->
+        <section id="tab-prem" class="tab-pane-custom">
+            <div class="row g-3">
+                <div class="col-lg-8">
+                    <div class="card-panel">
+                        <div class="d-flex justify-content-between align-items-center mb-3">
+                            <h6 class="mb-0"><i class="bi bi-patch-check-fill text-primary me-1"></i> Daftar Akses Prem</h6>
+                            <button class="btn btn-blue btn-sm" onclick="openActivateModal()"><i class="bi bi-plus-lg me-1"></i> Tambah Akses</button>
+                        </div>
+                        <div class="table-responsive">
+                            <table class="table table-hover align-middle mb-0">
+                                <thead>
+                                    <tr>
+                                        <th>User ID</th>
+                                        <th>Paket</th>
+                                        <th>Userbot</th>
+                                        <th>Masa Aktif</th>
+                                        <th class="text-end">Aksi</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="premTbody">
+                                    <tr><td colspan="5" class="text-center text-muted py-4">Memuat daftar prem...</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+                <div class="col-lg-4">
+                    <div class="card-panel">
+                        <h6 class="mb-3"><i class="bi bi-shield-exclamation text-danger me-1"></i> Session Revoked</h6>
+                        <div id="revokedList" class="d-flex flex-column gap-2 small text-muted">Memuat...</div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- ==================== TAB 5: BROADCAST & DM ==================== -->
+        <section id="tab-broadcast" class="tab-pane-custom">
+            <div class="row g-3">
+                <div class="col-lg-6">
+                    <div class="card-panel h-100">
+                        <h6 class="mb-1"><i class="bi bi-megaphone-fill text-primary me-1"></i> Broadcast Massal</h6>
+                        <p class="text-muted small mb-3">Kirim pengumuman ke seluruh userbot atau ke seluruh grup via Gcast.</p>
+                        <form id="broadcastForm">
+                            <div class="mb-3">
+                                <label class="form-label small fw-semibold">Target Broadcast</label>
+                                <select id="bcType" class="form-select form-select-sm rounded-3">
+                                    <option value="users">Seluruh Userbot (via Bot PM)</option>
+                                    <option value="groups">Seluruh Grup (via Gcast Worker)</option>
+                                </select>
+                            </div>
+                            <div class="mb-3">
+                                <label class="form-label small fw-semibold">Isi Pesan (HTML didukung)</label>
+                                <textarea id="bcMessage" class="form-control rounded-3" rows="5" placeholder="Tulis pesan pengumuman..." required></textarea>
+                            </div>
+                            <button type="submit" class="btn btn-blue w-100"><i class="bi bi-send-fill me-1"></i> Kirim Broadcast</button>
+                        </form>
+                    </div>
+                </div>
+                <div class="col-lg-6">
+                    <div class="card-panel h-100">
+                        <h6 class="mb-1"><i class="bi bi-chat-dots-fill text-primary me-1"></i> Kirim Pesan Personal (DM)</h6>
+                        <p class="text-muted small mb-3">Kirim notifikasi langsung dari bot ke satu User ID tertentu.</p>
+                        <form id="directDmForm">
+                            <div class="mb-3">
+                                <label class="form-label small fw-semibold">User ID Target</label>
+                                <input type="number" id="dmPageUid" class="form-control form-control-sm rounded-3" placeholder="Contoh: 123456789" required>
+                            </div>
+                            <div class="mb-3">
+                                <label class="form-label small fw-semibold">Isi Pesan (HTML didukung)</label>
+                                <textarea id="dmPageText" class="form-control rounded-3" rows="5" placeholder="Halo, paket Anda..." required></textarea>
+                            </div>
+                            <button type="submit" class="btn btn-outline-blue w-100"><i class="bi bi-send me-1"></i> Kirim Pesan DM</button>
+                        </form>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- ==================== TAB 6: KOTAK SARAN ==================== -->
+        <section id="tab-suggestions" class="tab-pane-custom">
+            <div class="card-panel">
+                <div class="d-flex justify-content-between align-items-center mb-3">
+                    <h6 class="mb-0"><i class="bi bi-chat-left-dots-fill text-primary me-1"></i> Kotak Saran Pengguna</h6>
+                    <button class="btn btn-outline-blue btn-sm" onclick="loadSuggestions()"><i class="bi bi-arrow-clockwise"></i></button>
+                </div>
+                <div id="suggestionsContainer" class="row g-3">
+                    <div class="col-12 text-center text-muted py-4">Memuat saran...</div>
+                </div>
+            </div>
+        </section>
+
+        <!-- ==================== TAB 7: LIVE CONSOLE ==================== -->
+        <section id="tab-logs" class="tab-pane-custom">
+            <div class="card-panel">
+                <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+                    <div class="d-flex align-items-center gap-2 flex-wrap">
+                        <h6 class="mb-0"><i class="bi bi-terminal-fill text-primary me-1"></i> Live Server Logs</h6>
+                        <span id="wsStatus" class="status-pill pill-gray">Disconnected</span>
+                        <span id="logLineCount" class="status-pill pill-blue">0 baris</span>
+                    </div>
+                    <div class="d-flex gap-2 align-items-center flex-wrap">
+                        <select id="logLevelFilter" class="form-select form-select-sm" style="width:125px;border-radius:8px;" onchange="renderLogs()">
+                            <option value="all">Semua Level</option>
+                            <option value="error">ERROR</option>
+                            <option value="warn">WARN</option>
+                            <option value="info">INFO</option>
+                            <option value="debug">DEBUG</option>
+                        </select>
+                        <input type="text" id="logFilter" class="form-control form-control-sm" style="width:180px;border-radius:8px;" placeholder="Filter log..." oninput="renderLogs()">
+                        <button id="btnAutoScroll" class="btn btn-outline-blue btn-sm active" onclick="toggleAutoScroll()"><i class="bi bi-arrow-down-circle"></i> Auto-Scroll</button>
+                        <button id="btnPauseLog" class="btn btn-outline-blue btn-sm" onclick="togglePauseLog()"><i class="bi bi-pause-fill"></i> Pause</button>
+                        <button class="btn btn-outline-blue btn-sm" onclick="reconnectLogsWs()" title="Muat Ulang / Reconnect"><i class="bi bi-arrow-clockwise"></i></button>
+                        <button class="btn btn-outline-danger btn-sm" onclick="clearLogs()"><i class="bi bi-trash"></i> Clear</button>
+                    </div>
+                </div>
+                <div id="logTerminal" class="terminal-box">Menghubungkan ke stream log server...</div>
+            </div>
+        </section>
+
+        <!-- ==================== TAB 8: PENJUALAN SELLER ==================== -->
+        <section id="tab-sales-sellers" class="tab-pane-custom">
+            <!-- 8 KPI Summary Cards -->
+            <div class="row g-3 mb-3">
+                <div class="col-6 col-xl-3">
+                    <div class="kpi-card">
+                        <div class="text-muted small fw-semibold">Total Seller Terdaftar</div>
+                        <div class="fs-4 fw-bold text-primary" id="skTotalSellers">0</div>
+                        <div class="small text-muted">Seller Aktif: <b id="skActiveSellers">0</b></div>
+                    </div>
+                </div>
+                <div class="col-6 col-xl-3">
+                    <div class="kpi-card">
+                        <div class="text-muted small fw-semibold">Total Transaksi Berhasil</div>
+                        <div class="fs-4 fw-bold text-dark" id="skTotalTx">0</div>
+                        <div class="small text-muted">Bulan ini: <b id="skMonthTx">0</b></div>
+                    </div>
+                </div>
+                <div class="col-6 col-xl-3">
+                    <div class="kpi-card">
+                        <div class="text-muted small fw-semibold">Total Omzet Keseluruhan</div>
+                        <div class="fs-5 fw-bold text-primary" id="skTotalRev">Rp0</div>
+                        <div class="small text-muted">Hari ini: <b id="skTodayRev">Rp0</b></div>
+                    </div>
+                </div>
+                <div class="col-6 col-xl-3">
+                    <div class="kpi-card">
+                        <div class="text-muted small fw-semibold">Omzet Bulan Ini</div>
+                        <div class="fs-5 fw-bold text-success" id="skMonthRev">Rp0</div>
+                        <div class="small text-muted text-truncate">Top: <b id="skTopSeller">-</b></div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 4 Sales Charts -->
+            <div class="row g-3 mb-3">
+                <div class="col-lg-6">
+                    <div class="card-panel">
+                        <h6 class="mb-2"><i class="bi bi-graph-up-arrow text-primary me-1"></i> Omzet Harian (14 Hari Terakhir)</h6>
+                        <div class="chart-box"><canvas id="chartSalesDaily"></canvas></div>
+                    </div>
+                </div>
+                <div class="col-lg-6">
+                    <div class="card-panel">
+                        <h6 class="mb-2"><i class="bi bi-bar-chart-fill text-primary me-1"></i> Omzet &amp; Transaksi Bulanan (Tahun Ini)</h6>
+                        <div class="chart-box"><canvas id="chartSalesMonthlyMini"></canvas></div>
+                    </div>
+                </div>
+                <div class="col-lg-7">
+                    <div class="card-panel">
+                        <h6 class="mb-2"><i class="bi bi-trophy-fill text-primary me-1"></i> Perbandingan Performa Seller</h6>
+                        <div class="chart-box"><canvas id="chartSellerPerf"></canvas></div>
+                    </div>
+                </div>
+                <div class="col-lg-5">
+                    <div class="card-panel">
+                        <h6 class="mb-2"><i class="bi bi-pie-chart-fill text-primary me-1"></i> Distribusi Penjualan Plan</h6>
+                        <div class="chart-box"><canvas id="chartSalesPlanPie"></canvas></div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Pending Settlements Notification Card (Auto-shown when sellers click Sudah Setor) -->
+            <div id="pendingSettleCard" class="card-panel mb-3 d-none" style="border:1.5px solid #3b82f6;background:linear-gradient(135deg,#eff6ff,#f8fbff);">
+                <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+                    <h6 class="mb-0 text-primary"><i class="bi bi-bell-fill me-1"></i> Pengajuan Setoran Menunggu Konfirmasi (<span id="pendingSettleCount">0</span>)</h6>
+                    <button class="btn btn-sm btn-outline-blue" onclick="loadSettlementsList()"><i class="bi bi-arrow-clockwise"></i></button>
+                </div>
+                <div class="table-responsive">
+                    <table class="table table-sm table-hover align-middle mb-0">
+                        <thead>
+                            <tr>
+                                <th>ID Setoran</th>
+                                <th>Seller</th>
+                                <th>Periode Penjualan</th>
+                                <th>Transaksi</th>
+                                <th>Total Setoran</th>
+                                <th>Waktu Ajuan</th>
+                                <th class="text-end">Konfirmasi</th>
+                            </tr>
+                        </thead>
+                        <tbody id="pendingSettleTbody"></tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- Pending Cancel / Duration Adjustments Notification Card -->
+            <div id="pendingAdjCard" class="card-panel mb-3 d-none" style="border:1.5px solid #0284c7;background:linear-gradient(135deg,#f0f9ff,#f8fbff);">
+                <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+                    <h6 class="mb-0 text-primary"><i class="bi bi-pencil-square me-1"></i> Pengajuan Batal / Koreksi Durasi (<span id="pendingAdjCount">0</span>)</h6>
+                    <button class="btn btn-sm btn-outline-blue" onclick="loadPendingAdjustments()"><i class="bi bi-arrow-clockwise"></i></button>
+                </div>
+                <div class="table-responsive">
+                    <table class="table table-sm table-hover align-middle mb-0">
+                        <thead>
+                            <tr>
+                                <th>ID</th>
+                                <th>Transaksi</th>
+                                <th>Seller</th>
+                                <th>Target</th>
+                                <th>Perubahan</th>
+                                <th>Waktu</th>
+                                <th class="text-end">Konfirmasi</th>
+                            </tr>
+                        </thead>
+                        <tbody id="pendingAdjTbody"></tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- Pending Account Transfers (Keban / Ganti Akun) -->
+            <div id="pendingTrfCard" class="card-panel mb-3 d-none" style="border:1.5px solid #2563eb;background:linear-gradient(135deg,#eff6ff,#f0f9ff);">
+                <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+                    <h6 class="mb-0 text-primary"><i class="bi bi-person-fill-gear me-1"></i> Pengajuan Pindah Akun / Keban (<span id="pendingTrfCount">0</span>)</h6>
+                    <button class="btn btn-sm btn-outline-blue" onclick="loadPendingTransfers()"><i class="bi bi-arrow-clockwise"></i></button>
+                </div>
+                <div class="table-responsive">
+                    <table class="table table-sm table-hover align-middle mb-0">
+                        <thead>
+                            <tr>
+                                <th>ID</th>
+                                <th>Pengaju</th>
+                                <th>Akun Lama</th>
+                                <th>Status Lama</th>
+                                <th>Akun Baru</th>
+                                <th>Plan &amp; Sisa</th>
+                                <th class="text-end">Konfirmasi</th>
+                            </tr>
+                        </thead>
+                        <tbody id="pendingTrfTbody"></tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- Sub-navigation inside Penjualan Seller -->
+            <div class="card-panel">
+                <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+                    <div class="btn-group btn-group-sm flex-wrap" role="group">
+                        <button class="btn btn-outline-blue active" id="subBtnSellers" onclick="switchSalesSub('sellers')"><i class="bi bi-people-fill me-1"></i> Daftar Seller</button>
+                        <button class="btn btn-outline-blue" id="subBtnSettlements" onclick="switchSalesSub('settlements')"><i class="bi bi-wallet2 me-1"></i> Riwayat Setoran</button>
+                        <button class="btn btn-outline-blue" id="subBtnActivities" onclick="switchSalesSub('activities')"><i class="bi bi-activity me-1"></i> Aktivitas Command</button>
+                        <button class="btn btn-outline-blue" id="subBtnTxs" onclick="switchSalesSub('txs')"><i class="bi bi-receipt me-1"></i> Daftar Transaksi</button>
+                    </div>
+                    <div class="d-flex gap-2 flex-wrap">
+                        <button class="btn btn-sm btn-outline-blue" onclick="exportSalesCsv('sellers')"><i class="bi bi-download me-1"></i> Export Seller (CSV)</button>
+                        <button class="btn btn-sm btn-outline-blue" onclick="exportSalesCsv('daily')"><i class="bi bi-file-earmark-spreadsheet me-1"></i> Export Harian</button>
+                        <button class="btn btn-sm btn-blue" onclick="exportSalesCsv('transactions')"><i class="bi bi-download me-1"></i> Export Transaksi</button>
+                        <button class="btn btn-sm btn-outline-danger" onclick="resetAllSalesData()" title="Reset seluruh data penjualan kembali ke 0"><i class="bi bi-trash3-fill me-1"></i> Reset Penjualan</button>
+                    </div>
+                </div>
+
+                <!-- Sub-pane A: Daftar Seller -->
+                <div id="salesSub-sellers">
+                    <div class="row g-2 mb-3 align-items-end">
+                        <div class="col-md-3">
+                            <input type="text" id="sfSearch" class="form-control form-control-sm rounded-3" placeholder="Cari nama, username, Seller ID..." oninput="loadSellersList(1)">
+                        </div>
+                        <div class="col-6 col-md-2">
+                            <select id="sfStatus" class="form-select form-select-sm rounded-3" onchange="loadSellersList(1)">
+                                <option value="all">Semua Status</option>
+                                <option value="Active">Active</option>
+                                <option value="Inactive">Inactive</option>
+                            </select>
+                        </div>
+                        <div class="col-6 col-md-2">
+                            <select id="sfSort" class="form-select form-select-sm rounded-3" onchange="loadSellersList(1)">
+                                <option value="revenue">Omzet Tertinggi</option>
+                                <option value="transactions">Transaksi Terbanyak</option>
+                                <option value="due">Tagihan Tertinggi</option>
+                                <option value="newest">Terbaru Terdaftar</option>
+                            </select>
+                        </div>
+                        <div class="col-6 col-md-2">
+                            <input type="date" id="sfFrom" class="form-control form-control-sm rounded-3" onchange="loadSellersList(1)">
+                        </div>
+                        <div class="col-6 col-md-2">
+                            <input type="date" id="sfTo" class="form-control form-control-sm rounded-3" onchange="loadSellersList(1)">
+                        </div>
+                        <div class="col-md-1">
+                            <button class="btn btn-sm btn-outline-secondary w-100" title="Reset Filter" onclick="resetSellerFilter()"><i class="bi bi-x-lg"></i></button>
+                        </div>
+                    </div>
+                    <div class="table-responsive">
+                        <table class="table table-hover align-middle mb-0">
+                            <thead>
+                                <tr>
+                                    <th>Seller ID</th>
+                                    <th>Nama Seller</th>
+                                    <th>Username</th>
+                                    <th>Telegram ID</th>
+                                    <th>Transaksi</th>
+                                    <th>Total Omzet</th>
+                                    <th>Tagihan</th>
+                                    <th>Terdaftar</th>
+                                    <th>Status</th>
+                                    <th class="text-end">Detail</th>
+                                </tr>
+                            </thead>
+                            <tbody id="sellersTbody">
+                                <tr><td colspan="10" class="text-center text-muted py-4">Memuat data seller...</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <div class="d-flex justify-content-between align-items-center mt-3 small text-muted">
+                        <span id="sellersPageInfo">Menampilkan 0 seller</span>
+                        <div class="btn-group btn-group-sm">
+                            <button class="btn btn-outline-blue" id="btnSellerPrev" onclick="loadSellersList(sellersPage - 1)">« Prev</button>
+                            <button class="btn btn-outline-blue" id="btnSellerNext" onclick="loadSellersList(sellersPage + 1)">Next »</button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Sub-pane A2: Riwayat Setoran (Periode Dari - Sampai) -->
+                <div id="salesSub-settlements" class="d-none">
+                    <div class="row g-2 mb-3">
+                        <div class="col-6 col-md-3">
+                            <select id="stfSeller" class="form-select form-select-sm rounded-3" onchange="loadSettlementsList()">
+                                <option value="all">Semua Seller</option>
+                            </select>
+                        </div>
+                        <div class="col-6 col-md-3">
+                            <select id="stfStatus" class="form-select form-select-sm rounded-3" onchange="loadSettlementsList()">
+                                <option value="all">Semua Status</option>
+                                <option value="Pending">Menunggu Konfirmasi</option>
+                                <option value="Approved">Lunas (Approved)</option>
+                                <option value="Rejected">Ditolak (Rejected)</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="table-responsive">
+                        <table class="table table-hover align-middle mb-0">
+                            <thead>
+                                <tr>
+                                    <th>ID Setoran</th>
+                                    <th>Seller</th>
+                                    <th>Periode (Dari – Sampai)</th>
+                                    <th>Transaksi</th>
+                                    <th>Total Setoran</th>
+                                    <th>Status</th>
+                                    <th>Waktu Konfirmasi</th>
+                                    <th class="text-end">Aksi</th>
+                                </tr>
+                            </thead>
+                            <tbody id="settlementsTbody">
+                                <tr><td colspan="8" class="text-center text-muted py-4">Memuat riwayat setoran...</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <!-- Sub-pane B: Aktivitas Command -->
+                <div id="salesSub-activities" class="d-none">
+                    <div class="row g-2 mb-3">
+                        <div class="col-6 col-md-2">
+                            <select id="afPreset" class="form-select form-select-sm rounded-3" onchange="onActPresetChange()">
+                                <option value="">Semua Waktu</option>
+                                <option value="today">Hari Ini</option>
+                                <option value="yesterday">Kemarin</option>
+                                <option value="7d">7 Hari Terakhir</option>
+                                <option value="30d">30 Hari Terakhir</option>
+                                <option value="month">Bulan Tertentu</option>
+                                <option value="custom">Rentang Custom</option>
+                            </select>
+                        </div>
+                        <div class="col-6 col-md-2 d-none" id="afMonthWrap">
+                            <input type="month" id="afMonth" class="form-control form-control-sm rounded-3" onchange="loadSellerActivities()">
+                        </div>
+                        <div class="col-6 col-md-2 d-none" id="afFromWrap">
+                            <input type="date" id="afFrom" class="form-control form-control-sm rounded-3" onchange="loadSellerActivities()">
+                        </div>
+                        <div class="col-6 col-md-2 d-none" id="afToWrap">
+                            <input type="date" id="afTo" class="form-control form-control-sm rounded-3" onchange="loadSellerActivities()">
+                        </div>
+                        <div class="col-6 col-md-2">
+                            <select id="afSeller" class="form-select form-select-sm rounded-3" onchange="loadSellerActivities()">
+                                <option value="all">Semua Seller</option>
+                            </select>
+                        </div>
+                        <div class="col-6 col-md-2">
+                            <select id="afCmd" class="form-select form-select-sm rounded-3" onchange="loadSellerActivities()">
+                                <option value="all">Semua Command</option>
+                                <option value="/join">/join</option>
+                                <option value="/joinpro">/joinpro</option>
+                            </select>
+                        </div>
+                        <div class="col-6 col-md-2">
+                            <select id="afStatus" class="form-select form-select-sm rounded-3" onchange="loadSellerActivities()">
+                                <option value="all">Semua Status</option>
+                                <option value="Success">Success</option>
+                                <option value="Failed">Failed</option>
+                                <option value="Pending">Pending</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="table-responsive">
+                        <table class="table table-hover align-middle mb-0">
+                            <thead>
+                                <tr>
+                                    <th>Waktu (WIB)</th>
+                                    <th>Seller</th>
+                                    <th>Command</th>
+                                    <th>User Tujuan</th>
+                                    <th>Durasi</th>
+                                    <th>Status</th>
+                                    <th>Keterangan</th>
+                                </tr>
+                            </thead>
+                            <tbody id="activitiesTbody">
+                                <tr><td colspan="7" class="text-center text-muted py-4">Memuat aktivitas...</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <!-- Sub-pane C: Transaksi -->
+                <div id="salesSub-txs" class="d-none">
+                    <div class="row g-2 mb-3">
+                        <div class="col-6 col-md-3">
+                            <select id="tfSeller" class="form-select form-select-sm rounded-3" onchange="loadSalesTransactions()">
+                                <option value="all">Semua Seller</option>
+                            </select>
+                        </div>
+                        <div class="col-6 col-md-2">
+                            <select id="tfStatus" class="form-select form-select-sm rounded-3" onchange="loadSalesTransactions()">
+                                <option value="all">Semua Status</option>
+                                <option value="Success">Success</option>
+                                <option value="Cancelled">Cancelled</option>
+                                <option value="Failed">Failed</option>
+                                <option value="Pending">Pending</option>
+                            </select>
+                        </div>
+                        <div class="col-6 col-md-3">
+                            <input type="date" id="tfFrom" class="form-control form-control-sm rounded-3" onchange="loadSalesTransactions()">
+                        </div>
+                        <div class="col-6 col-md-3">
+                            <input type="date" id="tfTo" class="form-control form-control-sm rounded-3" onchange="loadSalesTransactions()">
+                        </div>
+                    </div>
+                    <div class="table-responsive">
+                        <table class="table table-hover align-middle mb-0">
+                            <thead>
+                                <tr>
+                                    <th>ID Transaksi</th>
+                                    <th>Waktu (WIB)</th>
+                                    <th>Seller</th>
+                                    <th>User Tujuan</th>
+                                    <th>Plan</th>
+                                    <th>Harga</th>
+                                    <th>Status</th>
+                                    <th>Setoran</th>
+                                    <th class="text-end">Koreksi</th>
+                                </tr>
+                            </thead>
+                            <tbody id="txsTbody">
+                                <tr><td colspan="9" class="text-center text-muted py-4">Memuat transaksi...</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- ==================== TAB 9: STATISTIK BULANAN (JAN-DES) ==================== -->
+        <section id="tab-sales-monthly" class="tab-pane-custom">
+            <div class="card-panel mb-3">
+                <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
+                    <div class="d-flex gap-2 align-items-center flex-wrap">
+                        <select id="msMonth" class="form-select form-select-sm rounded-3" style="width:160px;" onchange="loadMonthlySales()">
+                            <option value="1">Januari</option>
+                            <option value="2">Februari</option>
+                            <option value="3">Maret</option>
+                            <option value="4">April</option>
+                            <option value="5">Mei</option>
+                            <option value="6">Juni</option>
+                            <option value="7">Juli</option>
+                            <option value="8">Agustus</option>
+                            <option value="9">September</option>
+                            <option value="10">Oktober</option>
+                            <option value="11">November</option>
+                            <option value="12">Desember</option>
+                        </select>
+                        <select id="msYear" class="form-select form-select-sm rounded-3" style="width:110px;" onchange="loadMonthlySales()"></select>
+                        <button class="btn btn-sm btn-blue" onclick="loadMonthlySales()"><i class="bi bi-arrow-clockwise me-1"></i> Muat Laporan</button>
+                    </div>
+                    <div class="d-flex gap-2 flex-wrap">
+                        <button class="btn btn-sm btn-outline-blue" onclick="exportSalesCsv('monthly')"><i class="bi bi-download me-1"></i> Export Bulan Ini (CSV)</button>
+                        <button class="btn btn-sm btn-outline-blue" onclick="exportSalesCsv('yearly')"><i class="bi bi-file-earmark-spreadsheet me-1"></i> Export Jan–Des (CSV)</button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- A. Ringkasan Bulanan -->
+            <div class="row g-3 mb-3">
+                <div class="col-6 col-lg-3">
+                    <div class="kpi-card">
+                        <div class="text-muted small fw-semibold">Omzet <span class="msLabelMonth">-</span></div>
+                        <div class="fs-5 fw-bold text-primary" id="msRev">Rp0</div>
+                        <div class="small text-muted">Rata-rata: <b id="msAvg">Rp0</b></div>
+                    </div>
+                </div>
+                <div class="col-6 col-lg-3">
+                    <div class="kpi-card">
+                        <div class="text-muted small fw-semibold">Transaksi Sukses / Gagal</div>
+                        <div class="fs-5 fw-bold text-dark"><span id="msSuccess">0</span> / <span class="text-danger" id="msFailed">0</span></div>
+                        <div class="small text-muted">Seller Aktif Menjual: <b id="msSellers">0</b></div>
+                    </div>
+                </div>
+                <div class="col-6 col-lg-3">
+                    <div class="kpi-card">
+                        <div class="text-muted small fw-semibold">Plan Terjual</div>
+                        <div class="fs-5 fw-bold text-dark">Riaa: <span class="text-info" id="msSmall">0</span> • Pro: <span class="text-primary" id="msPro">0</span></div>
+                        <div class="small text-muted">Periode terpilih</div>
+                    </div>
+                </div>
+                <div class="col-6 col-lg-3">
+                    <div class="kpi-card">
+                        <div class="text-muted small fw-semibold">Total Omzet Tahun Ini</div>
+                        <div class="fs-5 fw-bold text-success" id="msYtd">Rp0</div>
+                        <div class="small text-muted">MoM: <b id="msMom">0%</b> • YoY: <b id="msYoy">0%</b></div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- D. Perbandingan & Highlights -->
+            <div class="row g-3 mb-3">
+                <div class="col-md-4">
+                    <div class="card-panel h-100">
+                        <div class="small text-muted">Bulan Ini vs Bulan Sebelumnya</div>
+                        <div class="fw-bold fs-6 mt-1"><span id="cmpCur">Rp0</span> vs <span id="cmpPrev">Rp0</span></div>
+                        <div class="small mt-1">Pertumbuhan: <span id="cmpMomBadge" class="status-pill pill-blue">0%</span></div>
+                    </div>
+                </div>
+                <div class="col-md-4">
+                    <div class="card-panel h-100">
+                        <div class="small text-muted">Bulan Ini vs Tahun Lalu</div>
+                        <div class="fw-bold fs-6 mt-1"><span id="cmpCurYoy">Rp0</span> vs <span id="cmpPrevYoy">Rp0</span></div>
+                        <div class="small mt-1">Pertumbuhan YoY: <span id="cmpYoyBadge" class="status-pill pill-sky">0%</span></div>
+                    </div>
+                </div>
+                <div class="col-md-4">
+                    <div class="card-panel h-100">
+                        <div class="small text-muted">Rekor Tahun <span id="msYearLbl">-</span></div>
+                        <div class="small mt-1">Omzet Tertinggi: <b id="cmpBestRev">-</b></div>
+                        <div class="small">Transaksi Terbanyak: <b id="cmpBestTx">-</b></div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- B. Grafik 12 Bulan Jan-Des -->
+            <div class="card-panel mb-3">
+                <h6 class="mb-2"><i class="bi bi-bar-chart-line-fill text-primary me-1"></i> Grafik Omzet Januari–Desember (<span id="msChartYear">-</span>)</h6>
+                <div class="chart-box-tall"><canvas id="chartMonthly12"></canvas></div>
+            </div>
+
+            <!-- C. Ranking Seller Bulan Ini -->
+            <div class="card-panel mb-3">
+                <h6 class="mb-3"><i class="bi bi-award-fill text-primary me-1"></i> Ranking Seller — <span class="msLabelMonth">-</span></h6>
+                <div class="table-responsive">
+                    <table class="table table-hover align-middle mb-0">
+                        <thead>
+                            <tr>
+                                <th>Rank</th>
+                                <th>Nama Seller</th>
+                                <th>Seller ID</th>
+                                <th>Total Transaksi</th>
+                                <th>Riaa</th>
+                                <th>Riaa Pro</th>
+                                <th>Total Omzet</th>
+                                <th class="text-end">Profil</th>
+                            </tr>
+                        </thead>
+                        <tbody id="msRankingTbody">
+                            <tr><td colspan="8" class="text-center text-muted py-4">Memuat ranking...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- E. Detail Transaksi Bulanan -->
+            <div class="card-panel">
+                <h6 class="mb-3"><i class="bi bi-list-ul text-primary me-1"></i> Detail Transaksi — <span class="msLabelMonth">-</span></h6>
+                <div class="table-responsive">
+                    <table class="table table-hover align-middle mb-0">
+                        <thead>
+                            <tr>
+                                <th>Tanggal &amp; Waktu</th>
+                                <th>Seller</th>
+                                <th>Seller ID</th>
+                                <th>User Tujuan</th>
+                                <th>Command</th>
+                                <th>Plan</th>
+                                <th>Harga</th>
+                                <th>Status</th>
+                            </tr>
+                        </thead>
+                        <tbody id="msTxTbody">
+                            <tr><td colspan="8" class="text-center text-muted py-4">Memuat transaksi...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+
+        <!-- ==================== TAB 10: PENGATURAN HARGA PLAN ==================== -->
+        <section id="tab-sales-prices" class="tab-pane-custom">
+            <div class="row g-3">
+                <div class="col-lg-6">
+                    <div class="card-panel">
+                        <h6 class="mb-1"><i class="bi bi-tags-fill text-primary me-1"></i> Pengaturan Harga Plan (IDR / Bulan)</h6>
+                        <p class="text-muted small mb-3">Harga terbaru otomatis dipakai untuk transaksi berikutnya. Perubahan harga tidak mengubah riwayat transaksi lama (snapshot tersimpan).</p>
+                        <form id="planPricesForm">
+                            <div class="mb-3">
+                                <label class="form-label small fw-semibold">Harga Plan Riaa (Rp / bulan)</label>
+                                <div class="input-group">
+                                    <span class="input-group-text">Rp</span>
+                                    <input type="number" id="priceSmallInput" class="form-control" min="0" step="500" required>
+                                </div>
+                            </div>
+                            <div class="mb-3">
+                                <label class="form-label small fw-semibold">Harga Plan Riaa Pro (Rp / bulan)</label>
+                                <div class="input-group">
+                                    <span class="input-group-text">Rp</span>
+                                    <input type="number" id="priceSmallProInput" class="form-control" min="0" step="500" required>
+                                </div>
+                            </div>
+                            <div class="small text-muted mb-3">Terakhir diperbarui: <b id="priceUpdatedAt">-</b></div>
+                            <button type="submit" class="btn btn-blue w-100"><i class="bi bi-check-lg me-1"></i> Simpan Harga Plan</button>
+                        </form>
+                    </div>
+                </div>
+                <div class="col-lg-6">
+                    <div class="card-panel h-100">
+                        <h6 class="mb-3"><i class="bi bi-calculator-fill text-primary me-1"></i> Ringkasan Harga Aktif</h6>
+                        <table class="table align-middle mb-0">
+                            <thead>
+                                <tr><th>Plan</th><th>Command</th><th class="text-end">Harga / Bulan</th></tr>
+                            </thead>
+                            <tbody>
+                                <tr>
+                                    <td><span class="status-pill pill-sky">Riaa</span></td>
+                                    <td><code>/join</code></td>
+                                    <td class="text-end fw-bold text-primary" id="priceSmallDisp">Rp15.000</td>
+                                </tr>
+                                <tr>
+                                    <td><span class="status-pill pill-blue">Riaa Pro</span></td>
+                                    <td><code>/joinpro</code></td>
+                                    <td class="text-end fw-bold text-primary" id="priceProDisp">Rp25.000</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                        <div class="alert alert-info mt-3 mb-0 small rounded-3">
+                            <i class="bi bi-info-circle-fill me-1"></i> Jika seller mengaktifkan <code>/join @user 3</code> (3 bulan), sistem otomatis menghitung <b>3 × harga bulanan</b> dan menyimpan snapshot harga satuan + totalnya.
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+    </main>
+</div>
+
+<!-- ==================== MODALS ==================== -->
+<!-- Modal Detail Profil Seller -->
+<div class="modal fade" id="sellerDetailModal" tabindex="-1">
+    <div class="modal-dialog modal-xl modal-dialog-scrollable">
+        <div class="modal-content rounded-4 border-0 shadow">
+            <div class="modal-header border-bottom">
+                <div>
+                    <h6 class="modal-title fw-bold mb-0"><i class="bi bi-person-vcard-fill text-primary me-1"></i> Detail Profil Seller — <span id="sdTitleName">-</span></h6>
+                    <div class="small text-muted" id="sdTitleMeta">-</div>
+                </div>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <!-- Info + Status + Setoran -->
+                <div class="row g-3 mb-3">
+                    <div class="col-lg-6">
+                        <div class="p-3 rounded-3 h-100" style="background:#f8fbff;border:1px solid #dbeafe;">
+                            <div class="d-flex justify-content-between align-items-center mb-2">
+                                <h6 class="mb-0 small fw-bold text-primary">Informasi Seller</h6>
+                                <button id="sdToggleStatusBtn" class="btn btn-sm btn-outline-blue" onclick="toggleCurrentSellerStatus()">Toggle Status</button>
+                            </div>
+                            <div class="row g-2 small">
+                                <div class="col-6"><span class="text-muted">Seller ID:</span><br><b id="sdId">-</b></div>
+                                <div class="col-6"><span class="text-muted">Telegram ID:</span><br><b id="sdTgId">-</b></div>
+                                <div class="col-6"><span class="text-muted">Username:</span><br><b id="sdUname">-</b></div>
+                                <div class="col-6"><span class="text-muted">Terdaftar:</span><br><b id="sdReg">-</b></div>
+                                <div class="col-6"><span class="text-muted">Status:</span><br><span id="sdStatusBadge" class="status-pill pill-online">Active</span></div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="col-lg-6">
+                        <div class="p-3 rounded-3 h-100" style="background:linear-gradient(135deg,#eff6ff,#dbeafe);border:1px solid #93c5fd;">
+                            <div class="small fw-bold text-primary mb-1">Tagihan &amp; Setoran Seller</div>
+                            <div class="d-flex justify-content-between align-items-baseline flex-wrap gap-2 mb-1">
+                                <div>
+                                    <div class="small text-muted">Total Belum Disetor</div>
+                                    <div class="fs-4 fw-bold text-primary" id="sdDue">Rp0</div>
+                                </div>
+                                <div class="text-end small">
+                                    <div>Total Omzet: <b id="sdTotalRev">Rp0</b></div>
+                                    <div>Sudah Lunas: <b id="sdPaid">Rp0</b></div>
+                                </div>
+                            </div>
+                            <div class="small text-muted mb-2" id="sdUnpaidPeriod">Periode: Semua lunas</div>
+                            <div id="sdPendingBanner" class="alert alert-warning py-2 px-2 mb-2 small d-none"></div>
+                            <div class="d-flex gap-2">
+                                <button id="sdMarkAllBtn" class="btn btn-sm btn-success flex-fill fw-semibold" onclick="recordSellerPay(true)">
+                                    <i class="bi bi-check2-circle me-1"></i> Tandai Lunas Semua
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 6 Mini KPI -->
+                <div class="row g-2 mb-3">
+                    <div class="col-6 col-md-2"><div class="kpi-card p-2 text-center"><div class="small text-muted">Sukses</div><div class="fw-bold fs-5 text-success" id="sdSuccess">0</div></div></div>
+                    <div class="col-6 col-md-2"><div class="kpi-card p-2 text-center"><div class="small text-muted">Gagal</div><div class="fw-bold fs-5 text-danger" id="sdFailed">0</div></div></div>
+                    <div class="col-6 col-md-2"><div class="kpi-card p-2 text-center"><div class="small text-muted">Riaa</div><div class="fw-bold fs-5 text-info" id="sdSmall">0</div></div></div>
+                    <div class="col-6 col-md-2"><div class="kpi-card p-2 text-center"><div class="small text-muted">Riaa Pro</div><div class="fw-bold fs-5 text-primary" id="sdPro">0</div></div></div>
+                    <div class="col-6 col-md-2"><div class="kpi-card p-2 text-center"><div class="small text-muted">Rata-rata</div><div class="fw-bold small mt-1" id="sdAvg">Rp0</div></div></div>
+                    <div class="col-6 col-md-2"><div class="kpi-card p-2 text-center"><div class="small text-muted">Bulan Ini</div><div class="fw-bold small mt-1 text-primary" id="sdMonthRev">Rp0</div></div></div>
+                </div>
+
+                <!-- Filter + Performance Chart -->
+                <div class="card-panel mb-3">
+                    <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+                        <h6 class="mb-0 small fw-bold"><i class="bi bi-bar-chart-fill text-primary me-1"></i> Performa Bulanan Seller</h6>
+                        <div class="d-flex gap-2 align-items-center">
+                            <select id="sdFilterMonth" class="form-select form-select-sm rounded-3" style="width:130px;" onchange="reloadSellerDetail()">
+                                <option value="0">Semua Bulan</option>
+                                <option value="1">Januari</option><option value="2">Februari</option><option value="3">Maret</option>
+                                <option value="4">April</option><option value="5">Mei</option><option value="6">Juni</option>
+                                <option value="7">Juli</option><option value="8">Agustus</option><option value="9">September</option>
+                                <option value="10">Oktober</option><option value="11">November</option><option value="12">Desember</option>
+                            </select>
+                            <select id="sdFilterYear" class="form-select form-select-sm rounded-3" style="width:95px;" onchange="reloadSellerDetail()"></select>
+                            <button class="btn btn-sm btn-outline-blue" onclick="exportCurrentSellerCsv()"><i class="bi bi-download me-1"></i> Export CSV</button>
+                        </div>
+                    </div>
+                    <div style="height:210px;position:relative;"><canvas id="chartSellerDetailMonth"></canvas></div>
+                </div>
+
+                <!-- History Tabs -->
+                <div class="btn-group btn-group-sm mb-2">
+                    <button class="btn btn-outline-blue active" id="sdBtnTx" onclick="switchSdTab('tx')">Riwayat Penjualan</button>
+                    <button class="btn btn-outline-blue" id="sdBtnStl" onclick="switchSdTab('stl')">Riwayat Setoran</button>
+                    <button class="btn btn-outline-blue" id="sdBtnAct" onclick="switchSdTab('act')">Riwayat Aktivitas</button>
+                </div>
+                <div id="sdPaneTx" class="table-responsive">
+                    <table class="table table-sm table-hover align-middle mb-0">
+                        <thead><tr><th>Tanggal</th><th>ID Transaksi</th><th>User Tujuan</th><th>Plan</th><th>Harga</th><th>Status</th><th>Setoran</th></tr></thead>
+                        <tbody id="sdTxTbody"></tbody>
+                    </table>
+                </div>
+                <div id="sdPaneStl" class="table-responsive d-none">
+                    <table class="table table-sm table-hover align-middle mb-0">
+                        <thead><tr><th>ID Setoran</th><th>Periode (Dari – Sampai)</th><th>Transaksi</th><th>Total</th><th>Status</th><th>Waktu Konfirmasi</th></tr></thead>
+                        <tbody id="sdStlTbody"></tbody>
+                    </table>
+                </div>
+                <div id="sdPaneAct" class="table-responsive d-none">
+                    <table class="table table-sm table-hover align-middle mb-0">
+                        <thead><tr><th>Tanggal</th><th>Command</th><th>User Tujuan</th><th>Status</th><th>Keterangan</th></tr></thead>
+                        <tbody id="sdActTbody"></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Modal Aktivasi User -->
+<div class="modal fade" id="activateModal" tabindex="-1">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content rounded-4 border-0 shadow">
+            <div class="modal-header border-bottom">
+                <h6 class="modal-title fw-bold"><i class="bi bi-person-check-fill text-primary me-1"></i> Aktivasi / Perpanjang Paket User</h6>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <form id="activateForm">
+                <div class="modal-body">
+                    <div class="mb-3">
+                        <label class="form-label small fw-semibold">User ID Telegram</label>
+                        <input type="number" id="actUid" class="form-control rounded-3" placeholder="Contoh: 123456789" required>
+                    </div>
+                    <div class="row g-2 mb-2">
+                        <div class="col-6">
+                            <label class="form-label small fw-semibold">Paket</label>
+                            <select id="actPlan" class="form-select rounded-3">
+                                <option value="join">Riaa</option>
+                                <option value="joinpro">Riaa Pro</option>
+                            </select>
+                        </div>
+                        <div class="col-6">
+                            <label class="form-label small fw-semibold">Durasi (Hari)</label>
+                            <input type="number" id="actDays" class="form-control rounded-3" value="30" min="1" max="3650" required>
+                        </div>
+                    </div>
+                    <div class="d-flex gap-1 flex-wrap mt-2">
+                        <button type="button" class="btn btn-sm btn-outline-blue" onclick="document.getElementById('actDays').value=7">7 Hari</button>
+                        <button type="button" class="btn btn-sm btn-outline-blue" onclick="document.getElementById('actDays').value=30">30 Hari</button>
+                        <button type="button" class="btn btn-sm btn-outline-blue" onclick="document.getElementById('actDays').value=90">90 Hari</button>
+                        <button type="button" class="btn btn-sm btn-outline-blue" onclick="document.getElementById('actDays').value=365">1 Tahun</button>
+                    </div>
+                </div>
+                <div class="modal-footer border-top">
+                    <button type="button" class="btn btn-light btn-sm" data-bs-dismiss="modal">Batal</button>
+                    <button type="submit" class="btn btn-blue btn-sm">Aktifkan Sekarang</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
+<!-- Modal Set Expiry -->
+<div class="modal fade" id="expiryModal" tabindex="-1">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content rounded-4 border-0 shadow">
+            <div class="modal-header border-bottom">
+                <h6 class="modal-title fw-bold"><i class="bi bi-calendar-event-fill text-primary me-1"></i> Atur Masa Aktif Client</h6>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <form id="expiryForm">
+                <div class="modal-body">
+                    <input type="hidden" id="expUid">
+                    <div class="mb-2 small text-muted">User ID: <b id="expUidLabel" class="text-dark"></b></div>
+                    <div class="mb-3">
+                        <label class="form-label small fw-semibold">Tanggal &amp; Jam Berakhir (WIB)</label>
+                        <input type="datetime-local" id="expDateInput" class="form-control rounded-3" required>
+                    </div>
+                    <div class="d-flex gap-1 flex-wrap">
+                        <button type="button" class="btn btn-sm btn-outline-blue" onclick="setExpOffsetDays(7)">+7 Hari</button>
+                        <button type="button" class="btn btn-sm btn-outline-blue" onclick="setExpOffsetDays(30)">+30 Hari</button>
+                        <button type="button" class="btn btn-sm btn-outline-danger" onclick="setExpOffsetDays(0)">Expire Sekarang</button>
+                    </div>
+                </div>
+                <div class="modal-footer border-top">
+                    <button type="button" class="btn btn-light btn-sm" data-bs-dismiss="modal">Batal</button>
+                    <button type="submit" class="btn btn-blue btn-sm">Simpan Expiry</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
+<!-- Modal Add Session Manual -->
+<div class="modal fade" id="addSessionModal" tabindex="-1">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content rounded-4 border-0 shadow">
+            <div class="modal-header border-bottom">
+                <h6 class="modal-title fw-bold"><i class="bi bi-key-fill text-primary me-1"></i> Tambah Client (Session String)</h6>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <form id="addSessionForm">
+                <div class="modal-body">
+                    <div class="mb-2">
+                        <label class="form-label small fw-semibold">User ID</label>
+                        <input type="number" id="addUid" class="form-control form-control-sm rounded-3" required>
+                    </div>
+                    <div class="mb-2">
+                        <label class="form-label small fw-semibold">API ID</label>
+                        <input type="number" id="addApiId" class="form-control form-control-sm rounded-3" required>
+                    </div>
+                    <div class="mb-2">
+                        <label class="form-label small fw-semibold">API Hash</label>
+                        <input type="text" id="addApiHash" class="form-control form-control-sm rounded-3" required>
+                    </div>
+                    <div class="mb-2">
+                        <label class="form-label small fw-semibold">Session String</label>
+                        <textarea id="addSessionStr" class="form-control form-control-sm rounded-3" rows="3" required></textarea>
+                    </div>
+                </div>
+                <div class="modal-footer border-top">
+                    <button type="button" class="btn btn-light btn-sm" data-bs-dismiss="modal">Batal</button>
+                    <button type="submit" class="btn btn-blue btn-sm">Tambahkan &amp; Start</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
+<!-- Modal Reply Suggestion / Send DM -->
+<div class="modal fade" id="dmModal" tabindex="-1">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content rounded-4 border-0 shadow">
+            <div class="modal-header border-bottom">
+                <h6 class="modal-title fw-bold" id="dmModalTitle">Kirim Pesan DM</h6>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <form id="dmModalForm">
+                <div class="modal-body">
+                    <input type="hidden" id="dmModalMode">
+                    <input type="hidden" id="dmModalSaranId">
+                    <input type="hidden" id="dmModalUid">
+                    <div class="mb-2 small text-muted">Tujuan User ID: <b id="dmModalUidLabel" class="text-dark"></b></div>
+                    <textarea id="dmModalText" class="form-control rounded-3" rows="4" placeholder="Tulis pesan..." required></textarea>
+                </div>
+                <div class="modal-footer border-top">
+                    <button type="button" class="btn btn-light btn-sm" data-bs-dismiss="modal">Batal</button>
+                    <button type="submit" class="btn btn-blue btn-sm">Kirim</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
+<div id="toastArea" class="toast-container-fixed"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
+<script>
+    if (window.Telegram && window.Telegram.WebApp) {
+        try {
+            window.Telegram.WebApp.ready();
+            window.Telegram.WebApp.expand();
+        } catch (_) {}
+    }
+
+    let cachedStats = null;
+    let cachedClients = [];
+    let clientFilter = 'all';
+    let charts = {};
+    let logBuffer = [];
+    let logPaused = false;
+    let wsConn = null;
+
+    const TAB_META = {
+        overview: ['Overview Server & Userbot', 'Monitoring real-time client, resource VPS, dan layanan aktif'],
+        analytics: ['Grafik & Analitik Lengkap', 'Visualisasi diagram lingkaran dan diagram batang penggunaan server & userbot'],
+        'sales-sellers': ['Penjualan Seller', 'Registrasi otomatis seller, tracking aktivitas /join & /joinpro, transaksi, dan omzet'],
+        'sales-monthly': ['Statistik Penjualan Bulanan', 'Laporan omzet Januari–Desember, ranking seller bulanan, perbandingan MoM/YoY, dan export CSV'],
+        'sales-prices': ['Pengaturan Harga Plan', 'Atur harga jual plan Riaa dan Riaa Pro (snapshot otomatis tersimpan per transaksi)'],
+        clients: ['Manajemen Client Userbot', 'Kelola status online/offline, paket, masa aktif, dan kirim DM langsung'],
+        prem: ['Akses Prem & Session Revoked', 'Pantau izin pembuatan userbot serta akun yang sesinya tercabut'],
+        broadcast: ['Broadcast & Pesan Personal', 'Kirim pengumuman massal atau pesan DM langsung via bot'],
+        suggestions: ['Kotak Saran Pengguna', 'Baca, balas langsung ke Telegram user, atau hapus saran masuk'],
+        logs: ['Live Console Logs', 'Stream real-time aktivitas ria-server melalui WebSocket']
+    };
+
+    function toggleSidebar(force) {
+        const sb = document.getElementById('sidebar');
+        const bd = document.getElementById('sidebarBackdrop');
+        const open = typeof force === 'boolean' ? force : !sb.classList.contains('open');
+        sb.classList.toggle('open', open);
+        bd.classList.toggle('show', open);
+    }
+
+    function switchTab(tab) {
+        document.querySelectorAll('.tab-pane-custom').forEach(el => el.classList.remove('active'));
+        document.getElementById('tab-' + tab).classList.add('active');
+        document.querySelectorAll('.sidebar-nav .nav-link').forEach(a => {
+            a.classList.toggle('active', a.dataset.tab === tab);
+        });
+        const meta = TAB_META[tab] || ['Admin Portal', ''];
+        document.getElementById('pageTitle').textContent = meta[0];
+        document.getElementById('pageSubtitle').textContent = meta[1];
+        toggleSidebar(false);
+
+        if (tab === 'analytics' && cachedStats) renderAllAnalyticsCharts(cachedStats);
+        if (tab === 'sales-sellers') { loadSalesOverview(); loadSellersList(1); loadSettlementsList(); loadPendingAdjustments(); loadPendingTransfers(); }
+        if (tab === 'sales-monthly') loadMonthlySales();
+        if (tab === 'sales-prices') loadPlanPrices();
+        if (tab === 'clients') loadClients();
+        if (tab === 'prem') loadPrem();
+        if (tab === 'suggestions') loadSuggestions();
+        if (tab === 'logs') connectLogsWs();
+    }
+
+    function showToast(msg, ok = true) {
+        const id = 't_' + Date.now();
+        const cls = ok ? 'bg-primary text-white' : 'bg-danger text-white';
+        const area = document.getElementById('toastArea');
+        const el = document.createElement('div');
+        el.id = id;
+        el.className = `alert ${cls} shadow-lg py-2 px-3 mb-2 rounded-3 d-flex align-items-center justify-content-between gap-2`;
+        el.style.fontSize = '13px';
+        el.innerHTML = `<span><i class="bi ${ok ? 'bi-check-circle-fill' : 'bi-exclamation-triangle-fill'} me-2"></i>${escapeHtml(msg)}</span><button type="button" class="btn-close btn-close-white btn-sm" onclick="this.parentElement.remove()"></button>`;
+        area.appendChild(el);
+        setTimeout(() => { el.remove(); }, 4500);
+    }
+
+    function escapeHtml(s) {
+        return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function fmtUptime(sec) {
+        sec = Number(sec || 0);
+        if (sec <= 0) return '0s';
+        const d = Math.floor(sec / 86400);
+        const h = Math.floor((sec % 86400) / 3600);
+        const m = Math.floor((sec % 3600) / 60);
+        const s = Math.floor(sec % 60);
+        const parts = [];
+        if (d) parts.push(d + 'hri');
+        if (h) parts.push(h + 'j');
+        if (m) parts.push(m + 'm');
+        if (!d && s) parts.push(s + 'd');
+        return parts.join(' ') || '0s';
+    }
+
+    function fmtDateWib(iso) {
+        if (!iso) return '<span class="text-danger fw-semibold">Tidak ada</span>';
+        const dt = new Date(iso);
+        if (isNaN(dt.getTime())) return escapeHtml(iso);
+        const expired = dt.getTime() <= Date.now();
+        const str = dt.toLocaleString('id-ID', { timeZone: 'Asia/Jakarta', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+        return expired ? `<span class="text-danger fw-semibold">${str} (Exp)</span>` : `<span>${str}</span>`;
+    }
+
+    async function postForm(url, obj) {
+        const params = new URLSearchParams();
+        for (const [k, v] of Object.entries(obj)) params.append(k, String(v));
+        const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: params
+        });
+        if (res.status === 401) { window.location.href = '/login'; return null; }
+        return await res.json();
+    }
+
+    // ==================== STATS & CHARTS ====================
+    async function loadStats() {
+        try {
+            const res = await fetch('/api/system/stats');
+            if (res.status === 401) { window.location.href = '/login'; return; }
+            const data = await res.json();
+            cachedStats = data;
+            const sys = data.system || {};
+
+            document.getElementById('kpiClients').textContent = `${data.active_clients} / ${data.total_clients}`;
+            document.getElementById('kpiPrem').textContent = data.prem_count ?? 0;
+            document.getElementById('kpiRevoked').textContent = data.revoked_count ?? 0;
+
+            document.getElementById('kpiRam').textContent = `${sys.ram ?? 0}%`;
+            document.getElementById('barRam').style.width = `${Math.min(100, sys.ram ?? 0)}%`;
+            document.getElementById('kpiRamDetail').textContent = `${sys.ram_used ?? 0} / ${sys.ram_total ?? 0} GB • Bot: ${sys.proc_rss_mb ?? 0} MB`;
+
+            document.getElementById('kpiCpu').textContent = `${sys.cpu ?? 0}%`;
+            document.getElementById('barCpu').style.width = `${Math.min(100, sys.cpu ?? 0)}%`;
+            document.getElementById('kpiCpuDetail').textContent = `${sys.cpu_cores ?? 1} vCPU • Load: ${sys.load_avg ?? '-'}`;
+
+            document.getElementById('kpiDisk').textContent = `${sys.disk ?? 0}%`;
+            document.getElementById('barDisk').style.width = `${Math.min(100, sys.disk ?? 0)}%`;
+            document.getElementById('kpiDiskDetail').textContent = `${sys.disk_used ?? 0} / ${sys.disk_total ?? 0} GB • Sisa: ${sys.disk_avail ?? 0} GB`;
+
+            document.getElementById('sysOs').textContent = sys.os || '-';
+            setPill('pillMongo', data.db_connected, 'MongoDB');
+            setPill('pillRedis', data.redis_connected, 'Redis');
+            setPill('pillVc', data.vc_sidecar_connected, 'VC Sidecar');
+            document.getElementById('pillCalls').innerHTML = `<i class="bi bi-telephone-fill"></i> VC Call: ${data.vc_active_calls ?? 0}`;
+
+            const bUp = fmtUptime(sys.bot_uptime_secs);
+            document.getElementById('ovBotUptime').textContent = bUp;
+            document.getElementById('sbUptime').textContent = 'Up: ' + bUp;
+            document.getElementById('ovHostUptime').textContent = fmtUptime(sys.host_uptime_secs);
+            document.getElementById('ovTunnelUrl').textContent = sys.tunnel_url || window.location.origin;
+
+            renderOverviewCharts(data);
+            if (document.getElementById('tab-analytics').classList.contains('active')) {
+                renderAllAnalyticsCharts(data);
+            }
+        } catch (e) {
+            console.error(e);
+        }
+    }
+
+    function setPill(id, ok, label) {
+        const el = document.getElementById(id);
+        el.className = 'status-pill ' + (ok ? 'pill-online' : 'pill-offline');
+        el.innerHTML = `<i class="bi ${ok ? 'bi-check-circle-fill' : 'bi-x-circle-fill'}"></i> ${label}: ${ok ? 'Online' : 'Offline'}`;
+    }
+
+    function upsertChart(key, canvasId, config) {
+        const ctx = document.getElementById(canvasId);
+        if (!ctx) return;
+        if (charts[key]) charts[key].destroy();
+        charts[key] = new Chart(ctx, config);
+    }
+
+    function renderOverviewCharts(data) {
+        const ps = data.plan_stats || { small: 0, pro: 0 };
+        const sys = data.system || {};
+        upsertChart('ovPlan', 'ovChartPlan', {
+            type: 'doughnut',
+            data: {
+                labels: ['Paket Riaa', 'Paket Riaa Pro'],
+                datasets: [{ data: [ps.small, ps.pro], backgroundColor: ['#38bdf8', '#2563eb'], borderWidth: 2, borderColor: '#ffffff' }]
+            },
+            options: { responsive: true, maintainAspectRatio: false, cutout: '64%', plugins: { legend: { position: 'bottom' } } }
+        });
+        upsertChart('ovRes', 'ovChartRes', {
+            type: 'bar',
+            data: {
+                labels: ['CPU Load (%)', 'RAM VPS (%)', 'Disk / (%)'],
+                datasets: [{
+                    label: 'Penggunaan (%)',
+                    data: [sys.cpu ?? 0, sys.ram ?? 0, sys.disk ?? 0],
+                    backgroundColor: ['#0ea5e9', '#2563eb', '#1d4ed8'],
+                    borderRadius: 8,
+                    maxBarThickness: 54
+                }]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                plugins: { legend: { display: false } },
+                scales: { y: { beginAtZero: true, max: 100, ticks: { callback: v => v + '%' } } }
+            }
+        });
+    }
+
+    function renderAllAnalyticsCharts(data) {
+        const ps = data.plan_stats || { small: 0, pro: 0 };
+        const sys = data.system || {};
+        const exp = data.exp_buckets || { expired: 0, soon_3d: 0, week_7d: 0, month_30d: 0, long: 0 };
+        const cmds = data.top_commands || [];
+
+        // 1. Doughnut: Distribusi Paket
+        upsertChart('piePlan', 'chartPiePlan', {
+            type: 'doughnut',
+            data: {
+                labels: ['Riaa', 'Riaa Pro'],
+                datasets: [{ data: [ps.small, ps.pro], backgroundColor: ['#38bdf8', '#2563eb'], borderColor: '#fff', borderWidth: 2 }]
+            },
+            options: { responsive: true, maintainAspectRatio: false, cutout: '60%', plugins: { legend: { position: 'bottom' } } }
+        });
+
+        // 2. Pie: Status Client
+        upsertChart('pieStatus', 'chartPieStatus', {
+            type: 'pie',
+            data: {
+                labels: ['Online', 'Offline', 'Revoked'],
+                datasets: [{
+                    data: [data.active_clients || 0, data.offline_clients || 0, data.revoked_count || 0],
+                    backgroundColor: ['#10b981', '#0284c7', '#ef4444'],
+                    borderColor: '#fff',
+                    borderWidth: 2
+                }]
+            },
+            options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'bottom' } } }
+        });
+
+        // 3. Doughnut: RAM VPS
+        upsertChart('pieRam', 'chartPieRam', {
+            type: 'doughnut',
+            data: {
+                labels: ['RAM Terpakai (GB)', 'RAM Tersedia (GB)'],
+                datasets: [{
+                    data: [sys.ram_used || 0, sys.ram_free || 0],
+                    backgroundColor: ['#2563eb', '#bfdbfe'],
+                    borderColor: '#fff',
+                    borderWidth: 2
+                }]
+            },
+            options: { responsive: true, maintainAspectRatio: false, cutout: '60%', plugins: { legend: { position: 'bottom' } } }
+        });
+
+        // 4. Doughnut: Disk VPS
+        upsertChart('pieDisk', 'chartPieDisk', {
+            type: 'doughnut',
+            data: {
+                labels: ['Disk Terpakai (GB)', 'Disk Tersedia (GB)'],
+                datasets: [{
+                    data: [sys.disk_used || 0, sys.disk_avail || 0],
+                    backgroundColor: ['#0284c7', '#bae6fd'],
+                    borderColor: '#fff',
+                    borderWidth: 2
+                }]
+            },
+            options: { responsive: true, maintainAspectRatio: false, cutout: '60%', plugins: { legend: { position: 'bottom' } } }
+        });
+
+        // 5. Bar: Top 15 Commands (fixes `cmd` key & renders real command names!)
+        const top15 = cmds.slice(0, 15);
+        const cmdLabels = top15.length ? top15.map(c => '.' + (c.cmd || c.command || c[0] || '-')) : ['Belum ada data'];
+        const cmdCounts = top15.length ? top15.map(c => c.count ?? c[1] ?? 0) : [0];
+        upsertChart('barCmd', 'chartBarCommands', {
+            type: 'bar',
+            data: {
+                labels: cmdLabels,
+                datasets: [{
+                    label: 'Jumlah Eksekusi',
+                    data: cmdCounts,
+                    backgroundColor: '#2563eb',
+                    borderRadius: 7,
+                    maxBarThickness: 28
+                }]
+            },
+            options: {
+                indexAxis: 'y',
+                responsive: true,
+                maintainAspectRatio: false,
+                plugins: { legend: { display: false } },
+                scales: { x: { beginAtZero: true, ticks: { precision: 0 } } }
+            }
+        });
+
+        // 5b. Doughnut: Top Plugins / Modules
+        const plugins = data.top_plugins || [];
+        const pluginColors = ['#2563eb', '#0284c7', '#0ea5e9', '#38bdf8', '#1d4ed8', '#0369a1', '#60a5fa', '#1e40af', '#7dd3fc', '#93c5fd', '#0c4a6e', '#10b981', '#64748b'];
+        upsertChart('piePlugins', 'chartPiePlugins', {
+            type: 'doughnut',
+            data: {
+                labels: plugins.length ? plugins.map(p => p.plugin) : ['Belum ada data'],
+                datasets: [{
+                    data: plugins.length ? plugins.map(p => p.count) : [1],
+                    backgroundColor: plugins.length ? plugins.map((_, i) => pluginColors[i % pluginColors.length]) : ['#cbd5e1'],
+                    borderColor: '#fff',
+                    borderWidth: 2
+                }]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                cutout: '58%',
+                plugins: { legend: { position: 'bottom', labels: { boxWidth: 12, font: { size: 11 } } } }
+            }
+        });
+
+        renderCmdPluginTables(data);
+
+        // 6. Bar: Sisa Masa Aktif
+        upsertChart('barExp', 'chartBarExpiry', {
+            type: 'bar',
+            data: {
+                labels: ['Expired', '≤ 3 Hari', '4–7 Hari', '8–30 Hari', '> 30 Hari'],
+                datasets: [{
+                    label: 'Jumlah Client',
+                    data: [exp.expired, exp.soon_3d, exp.week_7d, exp.month_30d, exp.long],
+                    backgroundColor: ['#ef4444', '#f59e0b', '#38bdf8', '#0284c7', '#2563eb'],
+                    borderRadius: 7,
+                    maxBarThickness: 42
+                }]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                plugins: { legend: { display: false } },
+                scales: { y: { beginAtZero: true, ticks: { precision: 0 } } }
+            }
+        });
+
+        // 7. Bar: Beban Resource Server
+        upsertChart('barRes', 'chartBarResources', {
+            type: 'bar',
+            data: {
+                labels: ['CPU (%)', 'RAM (%)', 'Disk (%)'],
+                datasets: [{
+                    label: 'Beban (%)',
+                    data: [sys.cpu || 0, sys.ram || 0, sys.disk || 0],
+                    backgroundColor: ['#0ea5e9', '#2563eb', '#1d4ed8'],
+                    borderRadius: 8,
+                    maxBarThickness: 56
+                }]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                plugins: { legend: { display: false } },
+                scales: { y: { beginAtZero: true, max: 100, ticks: { callback: v => v + '%' } } }
+            }
+        });
+    }
+
+    // ==================== CLIENTS ====================
+    async function loadClients() {
+        try {
+            const res = await fetch('/api/clients');
+            if (res.status === 401) { window.location.href = '/login'; return; }
+            cachedClients = await res.json();
+            renderClientsTable();
+        } catch (e) { console.error(e); }
+    }
+
+    function setClientFilter(f, btn) {
+        clientFilter = f;
+        btn.parentElement.querySelectorAll('button').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        renderClientsTable();
+    }
+
+    function renderClientsTable() {
+        const q = (document.getElementById('clientSearch').value || '').trim();
+        const tbody = document.getElementById('clientsTbody');
+        const list = cachedClients.filter(c => {
+            if (q && !String(c.user_id).includes(q)) return false;
+            const isPro = String(c.plan || '').toLowerCase().includes('pro');
+            const isExp = !c.expiry || new Date(c.expiry).getTime() <= Date.now();
+            if (clientFilter === 'online') return c.is_active;
+            if (clientFilter === 'offline') return !c.is_active;
+            if (clientFilter === 'pro') return isPro;
+            if (clientFilter === 'expired') return isExp;
+            return true;
+        });
+
+        if (!list.length) {
+            tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-4">Tidak ada client yang cocok.</td></tr>';
+            return;
+        }
+
+        tbody.innerHTML = list.map(c => {
+            const isPro = String(c.plan || '').toLowerCase().includes('pro');
+            const nextPlan = isPro ? 'join' : 'joinpro';
+            const nextPlanLabel = isPro ? 'Riaa' : 'Riaa Pro';
+            const statusPill = c.is_active
+                ? '<span class="status-pill pill-online"><i class="bi bi-circle-fill" style="font-size:7px;"></i> Online</span>'
+                : '<span class="status-pill pill-offline"><i class="bi bi-circle-fill" style="font-size:7px;"></i> Offline</span>';
+            const planBadge = isPro
+                ? '<span class="status-pill pill-blue">Riaa Pro</span>'
+                : '<span class="status-pill pill-sky">Riaa</span>';
+            return `<tr>
+                <td class="fw-semibold font-monospace">${c.user_id}</td>
+                <td>${statusPill}</td>
+                <td>${planBadge}</td>
+                <td>${fmtDateWib(c.expiry)}</td>
+                <td class="text-end text-nowrap">
+                    <div class="btn-group btn-group-sm">
+                        <button class="btn btn-outline-primary" title="${c.is_active ? 'Restart' : 'Start'}" onclick="clientAction(${c.user_id}, '${c.is_active ? 'restart' : 'start'}')"><i class="bi ${c.is_active ? 'bi-arrow-repeat' : 'bi-play-fill'}"></i></button>
+                        <button class="btn btn-outline-warning" title="Stop" onclick="clientAction(${c.user_id}, 'stop')"><i class="bi bi-stop-fill"></i></button>
+                        <button class="btn btn-outline-info" title="Ubah ke ${nextPlanLabel}" onclick="switchPlan(${c.user_id}, '${nextPlan}')"><i class="bi bi-arrow-left-right"></i></button>
+                        <button class="btn btn-outline-secondary" title="Atur Expiry" onclick="openExpiryModal(${c.user_id}, '${c.expiry || ''}')"><i class="bi bi-calendar-event"></i></button>
+                        <button class="btn btn-outline-primary" title="Pindah Akun (Ganti Akun / Keban)" onclick="promptClientTransfer(${c.user_id})"><i class="bi bi-person-fill-up"></i></button>
+                        <button class="btn btn-outline-success" title="Kirim DM" onclick="openDmModal(${c.user_id})"><i class="bi bi-chat-dots"></i></button>
+                        <button class="btn btn-outline-danger" title="Hapus Permanen" onclick="clientAction(${c.user_id}, 'delete')"><i class="bi bi-trash"></i></button>
+                    </div>
+                </td>
+            </tr>`;
+        }).join('');
+    }
+
+    async function clientAction(uid, action) {
+        if (action === 'delete' && !confirm(`Hapus permanen client ${uid}?`)) return;
+        const r = await postForm('/api/clients/action', { user_id: uid, action });
+        if (r) { showToast(r.message, r.success); loadClients(); loadStats(); }
+    }
+
+    async function switchPlan(uid, plan) {
+        const r = await postForm('/api/clients/plan', { user_id: uid, plan });
+        if (r) { showToast(r.message, r.success); loadClients(); loadStats(); }
+    }
+
+    async function promptClientTransfer(oldUid) {
+        const val = prompt(`Pindahkan sisa masa aktif & settingan dari User ID ${oldUid} ke akun baru (tanpa bonus & Rp0 tagihan).\n\nMasukkan User ID Telegram akun baru:`);
+        if (val === null) return;
+        const newUid = parseInt(val.trim(), 10);
+        if (isNaN(newUid) || newUid <= 0 || newUid === oldUid) {
+            showToast('User ID baru tidak valid atau sama dengan akun lama!', false);
+            return;
+        }
+        if (!confirm(`Yakin pindahkan sisa masa aktif ${oldUid} → ${newUid}?\nAkun lama ${oldUid} akan langsung dicabut & dihentikan.`)) return;
+        const r = await postForm('/api/clients/transfer', { old_user_id: oldUid, new_user_id: newUid });
+        if (r) { showToast(r.message, r.success); loadClients(); loadStats(); }
+    }
+
+    async function bulkRestart(mode) {
+        const msg = mode === 'all' ? 'Restart seluruh client userbot sekarang?' : 'Start semua client yang sedang offline?';
+        if (!confirm(msg)) return;
+        showToast('Memproses bulk start/restart...', true);
+        const r = await postForm('/api/clients/bulk_restart', { mode });
+        if (r) { showToast(r.message, r.success); loadClients(); loadStats(); }
+    }
+
+    // ==================== PREM & REVOKED ====================
+    async function loadPrem() {
+        try {
+            const res = await fetch('/api/prem');
+            if (res.status === 401) { window.location.href = '/login'; return; }
+            const data = await res.json();
+            const tbody = document.getElementById('premTbody');
+            const prem = data.prem || [];
+            if (!prem.length) {
+                tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-4">Belum ada user prem.</td></tr>';
+            } else {
+                tbody.innerHTML = prem.map(p => {
+                    const isPro = String(p.plan || '').toLowerCase().includes('pro');
+                    const ubotStatus = p.is_online
+                        ? '<span class="status-pill pill-online">Online</span>'
+                        : (p.has_ubot ? '<span class="status-pill pill-offline">Terpasang (Off)</span>' : '<span class="status-pill pill-gray">Belum Pasang</span>');
+                    return `<tr>
+                        <td class="fw-semibold font-monospace">${p.user_id}</td>
+                        <td><span class="status-pill ${isPro ? 'pill-blue' : 'pill-sky'}">${isPro ? 'Riaa Pro' : 'Riaa'}</span></td>
+                        <td>${ubotStatus}</td>
+                        <td>${fmtDateWib(p.expiry)}</td>
+                        <td class="text-end">
+                            <button class="btn btn-sm btn-outline-danger" onclick="removePrem(${p.user_id})"><i class="bi bi-x-lg"></i> Cabut</button>
+                        </td>
+                    </tr>`;
+                }).join('');
+            }
+
+            const revBox = document.getElementById('revokedList');
+            const rev = data.revoked || [];
+            if (!rev.length) {
+                revBox.innerHTML = '<div class="text-center py-3 text-muted">Tidak ada sesi revoked.</div>';
+            } else {
+                revBox.innerHTML = rev.map(uid => `
+                    <div class="d-flex justify-content-between align-items-center p-2 rounded-3" style="background:#fef2f2;border:1px solid #fecaca;">
+                        <span class="fw-semibold font-monospace text-danger">${uid}</span>
+                        <button class="btn btn-sm btn-outline-blue py-0 px-2" onclick="openActivateModal(${uid})">Aktifkan</button>
+                    </div>
+                `).join('');
+            }
+        } catch (e) { console.error(e); }
+    }
+
+    async function removePrem(uid) {
+        if (!confirm(`Cabut akses prem untuk ${uid}?`)) return;
+        const r = await postForm('/api/prem/remove', { user_id: uid });
+        if (r) { showToast(r.message, r.success); loadPrem(); loadStats(); }
+    }
+
+    // ==================== SUGGESTIONS ====================
+    async function loadSuggestions() {
+        try {
+            const res = await fetch('/api/suggestions');
+            if (res.status === 401) { window.location.href = '/login'; return; }
+            const list = await res.json();
+            const box = document.getElementById('suggestionsContainer');
+            if (!list.length) {
+                box.innerHTML = '<div class="col-12 text-center text-muted py-4">Kotak saran masih kosong.</div>';
+                return;
+            }
+            box.innerHTML = list.map(s => `
+                <div class="col-md-6">
+                    <div class="p-3 rounded-3 h-100 d-flex flex-column justify-content-between" style="background:#f8fbff;border:1px solid #dbeafe;">
+                        <div>
+                            <div class="d-flex justify-content-between align-items-center mb-2">
+                                <span class="status-pill pill-blue">#${escapeHtml(s.ticket_id || 'saran')}</span>
+                                <span class="small text-muted font-monospace">UID: ${s.user_id}</span>
+                            </div>
+                            <div class="mb-3" style="font-size:13.5px;white-space:pre-wrap;">${escapeHtml(s.text)}</div>
+                        </div>
+                        <div class="d-flex justify-content-end gap-2">
+                            <button class="btn btn-sm btn-outline-blue" onclick="openReplyModal('${escapeHtml(s.id)}', ${s.user_id})"><i class="bi bi-reply-fill me-1"></i> Balas</button>
+                            <button class="btn btn-sm btn-outline-danger" onclick="deleteSuggestion('${escapeHtml(s.id)}')"><i class="bi bi-trash"></i></button>
+                        </div>
+                    </div>
+                </div>
+            `).join('');
+        } catch (e) { console.error(e); }
+    }
+
+    async function deleteSuggestion(id) {
+        if (!confirm('Hapus saran ini?')) return;
+        const r = await postForm('/api/suggestions/delete', { id });
+        if (r) { showToast(r.message, r.success); loadSuggestions(); }
+    }
+
+    function switchCmdRankTab(tab) {
+        document.getElementById('btnRankCmds').classList.toggle('active', tab === 'cmds');
+        document.getElementById('btnRankPlugins').classList.toggle('active', tab === 'plugins');
+        document.getElementById('paneRankCmds').classList.toggle('d-none', tab !== 'cmds');
+        document.getElementById('paneRankPlugins').classList.toggle('d-none', tab !== 'plugins');
+    }
+
+    function renderCmdPluginTables(data) {
+        const src = data || cachedStats;
+        if (!src) return;
+        const cmds = src.top_commands || [];
+        const plugins = src.top_plugins || [];
+        const totalExec = Number(src.total_cmd_executions || cmds.reduce((a, c) => a + (c.count || 0), 0));
+        const q = (document.getElementById('cmdStatSearch')?.value || '').trim().toLowerCase();
+
+        const elTot = document.getElementById('cmdStatTotal');
+        const elUniq = document.getElementById('cmdStatUniq');
+        const elTopP = document.getElementById('cmdStatTopPlugin');
+        if (elTot) elTot.textContent = totalExec.toLocaleString('id-ID') + 'x';
+        if (elUniq) elUniq.textContent = cmds.length;
+        if (elTopP) elTopP.textContent = plugins.length ? `${plugins[0].plugin} (${plugins[0].count}x)` : '-';
+
+        const fCmds = q ? cmds.filter(c => String(c.cmd || '').toLowerCase().includes(q) || String(c.plugin || '').toLowerCase().includes(q)) : cmds;
+        const cmdTbody = document.getElementById('topCmdsTbody');
+        if (cmdTbody) {
+            cmdTbody.innerHTML = fCmds.length ? fCmds.map((c, idx) => {
+                const rank = c.rank || (idx + 1);
+                const pct = Number(c.share_pct ?? (totalExec > 0 ? ((c.count / totalExec) * 100).toFixed(1) : 0));
+                const badgeCls = rank === 1 ? 'pill-blue' : (rank <= 3 ? 'pill-sky' : 'pill-gray');
+                return `<tr>
+                    <td><span class="status-pill ${badgeCls}">#${rank}</span></td>
+                    <td><code class="fw-bold text-primary" style="font-size:13px;">.${escapeHtml(c.cmd || '-')}</code></td>
+                    <td><span class="status-pill pill-sky">${escapeHtml(c.plugin || 'Lainnya')}</span></td>
+                    <td class="fw-bold">${Number(c.count || 0).toLocaleString('id-ID')}x</td>
+                    <td>
+                        <div class="d-flex align-items-center gap-2">
+                            <div class="progress flex-grow-1" style="height:7px;background:#e0f2fe;">
+                                <div class="progress-bar" style="width:${Math.min(100, pct)}%;background:linear-gradient(90deg,#2563eb,#0ea5e9);"></div>
+                            </div>
+                            <span class="small text-muted" style="min-width:40px;text-align:right;">${pct}%</span>
+                        </div>
+                    </td>
+                </tr>`;
+            }).join('') : '<tr><td colspan="5" class="text-center text-muted py-4">Belum ada data pemakaian command.</td></tr>';
+        }
+
+        const fPlugins = q ? plugins.filter(p => String(p.plugin || '').toLowerCase().includes(q)) : plugins;
+        const pTbody = document.getElementById('topPluginsTbody');
+        if (pTbody) {
+            pTbody.innerHTML = fPlugins.length ? fPlugins.map((p, idx) => {
+                const rank = p.rank || (idx + 1);
+                const pct = Number(p.share_pct ?? (totalExec > 0 ? ((p.count / totalExec) * 100).toFixed(1) : 0));
+                const badgeCls = rank === 1 ? 'pill-blue' : (rank <= 3 ? 'pill-sky' : 'pill-gray');
+                return `<tr>
+                    <td><span class="status-pill ${badgeCls}">#${rank}</span></td>
+                    <td class="fw-semibold text-dark"><i class="bi bi-puzzle-fill text-primary me-1"></i>${escapeHtml(p.plugin)}</td>
+                    <td><span class="status-pill pill-gray">${p.commands_count || 0} command</span></td>
+                    <td class="fw-bold text-primary">${Number(p.count || 0).toLocaleString('id-ID')}x</td>
+                    <td>
+                        <div class="d-flex align-items-center gap-2">
+                            <div class="progress flex-grow-1" style="height:7px;background:#e0f2fe;">
+                                <div class="progress-bar" style="width:${Math.min(100, pct)}%;background:linear-gradient(90deg,#1d4ed8,#38bdf8);"></div>
+                            </div>
+                            <span class="small text-muted" style="min-width:40px;text-align:right;">${pct}%</span>
+                        </div>
+                    </td>
+                </tr>`;
+            }).join('') : '<tr><td colspan="5" class="text-center text-muted py-4">Belum ada data pemakaian plugin.</td></tr>';
+        }
+    }
+
+    // ==================== LIVE LOGS WS ====================
+    let logAutoScroll = true;
+    let wsReconnectTimer = null;
+
+    function pushLogLine(raw) {
+        let line = String(raw ?? '').trimEnd();
+        if (!line) return;
+        // Strip legacy accidental JSON quotes if ever present
+        if (line.startsWith('"') && line.endsWith('"')) {
+            try { line = JSON.parse(line); } catch (_) {}
+        }
+        if (logBuffer.length && logBuffer[logBuffer.length - 1] === line) return;
+        logBuffer.push(line);
+        if (logBuffer.length > 500) logBuffer.shift();
+    }
+
+    async function preloadLogHistory() {
+        try {
+            const res = await fetch('/api/system/logs');
+            if (res.status === 401) { window.location.href = '/login'; return; }
+            const data = await res.json();
+            if (data.success && Array.isArray(data.lines) && data.lines.length) {
+                if (logBuffer.length === 0) {
+                    data.lines.forEach(pushLogLine);
+                    renderLogs();
+                }
+            }
+        } catch (_) {}
+    }
+
+    function connectLogsWs(forceReconnect = false) {
+        if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
+        if (forceReconnect && wsConn) {
+            try { wsConn.onclose = null; wsConn.close(); } catch (_) {}
+            wsConn = null;
+        }
+        if (wsConn && (wsConn.readyState === WebSocket.OPEN || wsConn.readyState === WebSocket.CONNECTING)) return;
+
+        preloadLogHistory();
+
+        const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const badge = document.getElementById('wsStatus');
+        badge.className = 'status-pill pill-sky';
+        badge.textContent = 'Connecting...';
+        wsConn = new WebSocket(`${proto}//${location.host}/ws/logs`);
+        wsConn.onopen = () => {
+            badge.className = 'status-pill pill-online';
+            badge.textContent = 'Live Connected';
+        };
+        wsConn.onmessage = (ev) => {
+            if (logPaused) return;
+            pushLogLine(ev.data);
+            renderLogs();
+        };
+        wsConn.onerror = () => {
+            badge.className = 'status-pill pill-offline';
+            badge.textContent = 'Error / Reconnecting...';
+        };
+        wsConn.onclose = () => {
+            badge.className = 'status-pill pill-offline';
+            badge.textContent = 'Disconnected';
+            wsConn = null;
+            if (document.getElementById('tab-logs').classList.contains('active')) {
+                wsReconnectTimer = setTimeout(() => connectLogsWs(false), 3000);
+            }
+        };
+    }
+
+    function reconnectLogsWs() {
+        logBuffer = [];
+        connectLogsWs(true);
+    }
+
+    function toggleAutoScroll() {
+        logAutoScroll = !logAutoScroll;
+        const btn = document.getElementById('btnAutoScroll');
+        btn.classList.toggle('active', logAutoScroll);
+    }
+
+    function renderLogs() {
+        const q = (document.getElementById('logFilter')?.value || '').toLowerCase();
+        const lvl = (document.getElementById('logLevelFilter')?.value || 'all').toLowerCase();
+        const term = document.getElementById('logTerminal');
+        const filtered = logBuffer.filter(l => {
+            const low = l.toLowerCase();
+            if (lvl !== 'all' && !low.includes(lvl)) return false;
+            if (q && !low.includes(q)) return false;
+            return true;
+        });
+        const cntEl = document.getElementById('logLineCount');
+        if (cntEl) cntEl.textContent = `${filtered.length} baris`;
+        term.innerHTML = filtered.map(line => {
+            const low = line.toLowerCase();
+            const cls = low.includes('[system]') ? 'log-sys'
+                : (low.includes(' error') || low.includes('[error]') ? 'log-err'
+                : (low.includes(' warn') || low.includes('[warn]') ? 'log-warn'
+                : (low.includes(' debug') || low.includes('[debug]') ? 'log-dbg' : 'log-info')));
+            return `<div class="log-line ${cls}">${escapeHtml(line)}</div>`;
+        }).join('') || '<div class="text-muted">Belum ada log yang cocok dengan filter...</div>';
+        if (logAutoScroll) term.scrollTop = term.scrollHeight;
+    }
+
+    function togglePauseLog() {
+        logPaused = !logPaused;
+        document.getElementById('btnPauseLog').innerHTML = logPaused ? '<i class="bi bi-play-fill"></i> Resume' : '<i class="bi bi-pause-fill"></i> Pause';
+    }
+
+    function clearLogs() {
+        logBuffer = [];
+        renderLogs();
+    }
+
+    // ==================== MODALS & FORMS ====================
+    function openActivateModal(prefillUid = '') {
+        document.getElementById('actUid').value = prefillUid;
+        new bootstrap.Modal(document.getElementById('activateModal')).show();
+    }
+
+    function openAddSessionModal() {
+        new bootstrap.Modal(document.getElementById('addSessionModal')).show();
+    }
+
+    function openExpiryModal(uid, currentIso) {
+        document.getElementById('expUid').value = uid;
+        document.getElementById('expUidLabel').textContent = uid;
+        const dt = currentIso ? new Date(currentIso) : new Date(Date.now() + 30 * 86400000);
+        setDatetimeLocalWib(dt);
+        new bootstrap.Modal(document.getElementById('expiryModal')).show();
+    }
+
+    function setDatetimeLocalWib(dateObj) {
+        const wib = new Date(dateObj.getTime() + 7 * 3600000);
+        document.getElementById('expDateInput').value = wib.toISOString().slice(0, 16);
+    }
+
+    function setExpOffsetDays(days) {
+        const target = days === 0 ? new Date(Date.now() - 60000) : new Date(Date.now() + days * 86400000);
+        setDatetimeLocalWib(target);
+    }
+
+    function openDmModal(uid) {
+        document.getElementById('dmModalMode').value = 'dm';
+        document.getElementById('dmModalUid').value = uid;
+        document.getElementById('dmModalUidLabel').textContent = uid;
+        document.getElementById('dmModalTitle').textContent = 'Kirim Pesan DM ke User';
+        document.getElementById('dmModalText').value = '';
+        new bootstrap.Modal(document.getElementById('dmModal')).show();
+    }
+
+    function openReplyModal(saranId, uid) {
+        document.getElementById('dmModalMode').value = 'reply';
+        document.getElementById('dmModalSaranId').value = saranId;
+        document.getElementById('dmModalUid').value = uid;
+        document.getElementById('dmModalUidLabel').textContent = uid;
+        document.getElementById('dmModalTitle').textContent = 'Balas Saran Pengguna';
+        document.getElementById('dmModalText').value = '';
+        new bootstrap.Modal(document.getElementById('dmModal')).show();
+    }
+
+    document.getElementById('activateForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const r = await postForm('/api/clients/activate', {
+            user_id: document.getElementById('actUid').value,
+            plan: document.getElementById('actPlan').value,
+            days: document.getElementById('actDays').value
+        });
+        if (r) {
+            showToast(r.message, r.success);
+            bootstrap.Modal.getInstance(document.getElementById('activateModal'))?.hide();
+            refreshAll();
+        }
+    });
+
+    document.getElementById('expiryForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const r = await postForm('/api/clients/expiry', {
+            user_id: document.getElementById('expUid').value,
+            expiry_date: document.getElementById('expDateInput').value
+        });
+        if (r) {
+            showToast(r.message, r.success);
+            bootstrap.Modal.getInstance(document.getElementById('expiryModal'))?.hide();
+            loadClients(); loadStats();
+        }
+    });
+
+    document.getElementById('addSessionForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const r = await postForm('/api/clients/add', {
+            user_id: document.getElementById('addUid').value,
+            api_id: document.getElementById('addApiId').value,
+            api_hash: document.getElementById('addApiHash').value.trim(),
+            session_string: document.getElementById('addSessionStr').value.trim()
+        });
+        if (r) {
+            showToast(r.message, r.success);
+            bootstrap.Modal.getInstance(document.getElementById('addSessionModal'))?.hide();
+            loadClients(); loadStats();
+        }
+    });
+
+    document.getElementById('dmModalForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const mode = document.getElementById('dmModalMode').value;
+        const uid = document.getElementById('dmModalUid').value;
+        const text = document.getElementById('dmModalText').value.trim();
+        let r;
+        if (mode === 'reply') {
+            r = await postForm('/api/suggestions/reply', {
+                saran_id: document.getElementById('dmModalSaranId').value,
+                user_id: uid,
+                reply_text: text
+            });
+        } else {
+            r = await postForm('/api/clients/send_dm', { user_id: uid, text });
+        }
+        if (r) {
+            showToast(r.message, r.success);
+            bootstrap.Modal.getInstance(document.getElementById('dmModal'))?.hide();
+        }
+    });
+
+    document.getElementById('broadcastForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (!confirm('Kirim broadcast sekarang?')) return;
+        const r = await postForm('/api/broadcast', {
+            type: document.getElementById('bcType').value,
+            message: document.getElementById('bcMessage').value.trim()
+        });
+        if (r) { showToast(r.message, r.success); document.getElementById('bcMessage').value = ''; }
+    });
+
+    document.getElementById('directDmForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const r = await postForm('/api/clients/send_dm', {
+            user_id: document.getElementById('dmPageUid').value,
+            text: document.getElementById('dmPageText').value.trim()
+        });
+        if (r) { showToast(r.message, r.success); if (r.success) document.getElementById('dmPageText').value = ''; }
+    });
+
+    function copyTunnelUrl() {
+        const txt = document.getElementById('ovTunnelUrl').textContent;
+        navigator.clipboard?.writeText(txt).then(() => showToast('URL Portal disalin!', true));
+    }
+
+    async function logout() {
+        await fetch('/api/auth/logout', { method: 'POST' });
+        window.location.href = '/login';
+    }
+
+    function refreshAll() {
+        loadStats();
+        if (document.getElementById('tab-clients').classList.contains('active')) loadClients();
+        if (document.getElementById('tab-prem').classList.contains('active')) loadPrem();
+        if (document.getElementById('tab-suggestions').classList.contains('active')) loadSuggestions();
+        if (document.getElementById('tab-sales-sellers').classList.contains('active')) { loadSalesOverview(); loadSellersList(sellersPage); loadSettlementsList(); loadPendingAdjustments(); loadPendingTransfers(); }
+        if (document.getElementById('tab-sales-monthly').classList.contains('active')) loadMonthlySales();
+        if (document.getElementById('tab-sales-prices').classList.contains('active')) loadPlanPrices();
+    }
+
+    // ==================== SELLER & SALES MODULE ====================
+    let sellersPage = 1;
+    let currentSellerDetailId = null;
+    let currentSellerStatus = 'Active';
+
+    function fmtRp(n) {
+        return 'Rp' + Number(n || 0).toLocaleString('id-ID');
+    }
+
+    const SHORT_MONTHS_ID = ['','Jan','Feb','Mar','Apr','Mei','Jun','Jul','Agu','Sep','Okt','Nov','Des'];
+    function fmtDateShort(d) {
+        if (!d) return '-';
+        const p = String(d).split('-');
+        if (p.length === 3) return `${p[2]} ${SHORT_MONTHS_ID[Number(p[1])] || p[1]} ${p[0]}`;
+        return d;
+    }
+    function fmtPeriodRange(s, e) {
+        if (!s && !e) return '-';
+        if (!s) return fmtDateShort(e);
+        if (!e || s === e) return fmtDateShort(s);
+        return `${fmtDateShort(s)} – ${fmtDateShort(e)}`;
+    }
+    function fmtSettlementBadge(st, id) {
+        if (st === 'Settled' || st === 'Approved') return `<span class="status-pill pill-online">Lunas${id ? ' (' + escapeHtml(id) + ')' : ''}</span>`;
+        if (st === 'Pending') return `<span class="status-pill pill-sky">Menunggu</span>`;
+        if (st === 'Rejected') return `<span class="status-pill pill-offline">Ditolak</span>`;
+        return `<span class="status-pill pill-offline">Belum Setor</span>`;
+    }
+
+    // Populate year dropdowns
+    (function initSalesDateControls() {
+        const now = new Date();
+        const curY = now.getFullYear();
+        const curM = now.getMonth() + 1;
+        document.getElementById('msMonth').value = String(curM);
+        for (const selId of ['msYear', 'sdFilterYear']) {
+            const el = document.getElementById(selId);
+            if (!el) continue;
+            for (let y = curY + 1; y >= curY - 4; y--) {
+                const opt = document.createElement('option');
+                opt.value = y; opt.textContent = y;
+                if (y === curY) opt.selected = true;
+                el.appendChild(opt);
+            }
+        }
+    })();
+
+    function switchSalesSub(sub) {
+        for (const k of ['sellers', 'settlements', 'activities', 'txs']) {
+            document.getElementById('salesSub-' + k).classList.toggle('d-none', k !== sub);
+        }
+        document.getElementById('subBtnSellers').classList.toggle('active', sub === 'sellers');
+        document.getElementById('subBtnSettlements').classList.toggle('active', sub === 'settlements');
+        document.getElementById('subBtnActivities').classList.toggle('active', sub === 'activities');
+        document.getElementById('subBtnTxs').classList.toggle('active', sub === 'txs');
+        if (sub === 'settlements') loadSettlementsList();
+        if (sub === 'activities') loadSellerActivities();
+        if (sub === 'txs') loadSalesTransactions();
+    }
+
+    async function loadSalesOverview() {
+        try {
+            const res = await fetch('/api/sales/overview');
+            if (res.status === 401) { window.location.href = '/login'; return; }
+            const data = await res.json();
+            if (!data.success || !data.overview) return;
+            const o = data.overview;
+
+            document.getElementById('skTotalSellers').textContent = o.total_sellers;
+            document.getElementById('skActiveSellers').textContent = o.active_sellers;
+            document.getElementById('skTotalTx').textContent = o.total_transactions;
+            document.getElementById('skMonthTx').textContent = o.month_transactions;
+            document.getElementById('skTotalRev').textContent = fmtRp(o.total_revenue);
+            document.getElementById('skTodayRev').textContent = fmtRp(o.today_revenue);
+            document.getElementById('skMonthRev').textContent = fmtRp(o.month_revenue);
+            document.getElementById('skTopSeller').textContent = o.top_seller_revenue > 0
+                ? `${o.top_seller_name} (${fmtRp(o.top_seller_revenue)})` : '-';
+
+            // Daily chart
+            upsertChart('salesDaily', 'chartSalesDaily', {
+                type: 'bar',
+                data: {
+                    labels: o.daily_series.map(d => d.date.slice(5)),
+                    datasets: [{ label: 'Omzet Harian (Rp)', data: o.daily_series.map(d => d.revenue), backgroundColor: '#2563eb', borderRadius: 6 }]
+                },
+                options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { beginAtZero: true } } }
+            });
+
+            // Monthly mini chart
+            upsertChart('salesMonthlyMini', 'chartSalesMonthlyMini', {
+                type: 'bar',
+                data: {
+                    labels: o.monthly_series.map(m => m.label.slice(0, 3)),
+                    datasets: [
+                        { label: 'Omzet (Rp)', data: o.monthly_series.map(m => m.revenue), backgroundColor: '#0284c7', borderRadius: 6, yAxisID: 'y' },
+                        { label: 'Transaksi', data: o.monthly_series.map(m => m.transactions), type: 'line', borderColor: '#10b981', backgroundColor: '#10b981', tension: 0.3, yAxisID: 'y1' }
+                    ]
+                },
+                options: {
+                    responsive: true, maintainAspectRatio: false,
+                    scales: { y: { beginAtZero: true, position: 'left' }, y1: { beginAtZero: true, position: 'right', grid: { drawOnChartArea: false }, ticks: { precision: 0 } } }
+                }
+            });
+
+            // Seller performance bar chart
+            const perf = o.seller_performance || [];
+            upsertChart('sellerPerf', 'chartSellerPerf', {
+                type: 'bar',
+                data: {
+                    labels: perf.length ? perf.map(p => `${p.seller_name} (${p.seller_id})`) : ['Belum ada seller'],
+                    datasets: [{ label: 'Omzet (Rp)', data: perf.length ? perf.map(p => p.total_revenue) : [0], backgroundColor: '#2563eb', borderRadius: 6 }]
+                },
+                options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { beginAtZero: true } } }
+            });
+
+            // Plan distribution doughnut
+            upsertChart('salesPlanPie', 'chartSalesPlanPie', {
+                type: 'doughnut',
+                data: {
+                    labels: [`Riaa (${o.small_sold})`, `Riaa Pro (${o.smallpro_sold})`],
+                    datasets: [{ data: [o.small_revenue, o.smallpro_revenue], backgroundColor: ['#38bdf8', '#2563eb'], borderColor: '#fff', borderWidth: 2 }]
+                },
+                options: { responsive: true, maintainAspectRatio: false, cutout: '60%', plugins: { legend: { position: 'bottom' } } }
+            });
+        } catch (e) { console.error(e); }
+    }
+
+    function resetSellerFilter() {
+        document.getElementById('sfSearch').value = '';
+        document.getElementById('sfStatus').value = 'all';
+        document.getElementById('sfSort').value = 'revenue';
+        document.getElementById('sfFrom').value = '';
+        document.getElementById('sfTo').value = '';
+        loadSellersList(1);
+    }
+
+    async function loadSellersList(page = 1) {
+        sellersPage = Math.max(1, page);
+        const params = new URLSearchParams({
+            search: document.getElementById('sfSearch').value || '',
+            status: document.getElementById('sfStatus').value || 'all',
+            sort_by: document.getElementById('sfSort').value || 'revenue',
+            date_from: document.getElementById('sfFrom').value || '',
+            date_to: document.getElementById('sfTo').value || '',
+            page: String(sellersPage),
+            per_page: '15'
+        });
+        try {
+            const res = await fetch('/api/sales/sellers?' + params.toString());
+            if (res.status === 401) { window.location.href = '/login'; return; }
+            const data = await res.json();
+            const list = data.sellers || [];
+            const total = data.total || 0;
+            const totalPages = Math.max(1, Math.ceil(total / 15));
+
+            // Populate seller filter dropdowns
+            for (const selId of ['afSeller', 'tfSeller', 'stfSeller']) {
+                const el = document.getElementById(selId);
+                if (!el) continue;
+                const prev = el.value;
+                el.innerHTML = '<option value="all">Semua Seller</option>' + list.map(s => `<option value="${escapeHtml(s.seller_id)}">${escapeHtml(s.name)} (${escapeHtml(s.seller_id)})</option>`).join('');
+                if (prev) el.value = prev;
+            }
+
+            const tbody = document.getElementById('sellersTbody');
+            if (!list.length) {
+                tbody.innerHTML = '<tr><td colspan="10" class="text-center text-muted py-4">Belum ada seller terdaftar. Seller otomatis terdaftar saat menjalankan /join atau /joinpro.</td></tr>';
+            } else {
+                tbody.innerHTML = list.map(s => `<tr>
+                    <td class="fw-bold font-monospace text-primary">${escapeHtml(s.seller_id)}</td>
+                    <td class="fw-semibold">${escapeHtml(s.name)}</td>
+                    <td>${s.username ? '@' + escapeHtml(s.username) : '<span class="text-muted">-</span>'}</td>
+                    <td class="font-monospace">${s.telegram_user_id}</td>
+                    <td class="fw-semibold">${s.total_transactions}</td>
+                    <td class="fw-bold text-primary">${fmtRp(s.total_revenue)}</td>
+                    <td class="fw-bold ${s.amount_due > 0 ? 'text-danger' : 'text-success'}">${fmtRp(s.amount_due)}</td>
+                    <td class="small text-muted">${escapeHtml(s.registered_at)}</td>
+                    <td><span class="status-pill ${s.status === 'Active' ? 'pill-online' : 'pill-offline'}">${escapeHtml(s.status)}</span></td>
+                    <td class="text-end"><button class="btn btn-sm btn-outline-blue" onclick="openSellerDetail('${escapeHtml(s.seller_id)}')"><i class="bi bi-eye-fill me-1"></i> Detail</button></td>
+                </tr>`).join('');
+            }
+            document.getElementById('sellersPageInfo').textContent = `Halaman ${sellersPage} / ${totalPages} • Total ${total} seller`;
+            document.getElementById('btnSellerPrev').disabled = sellersPage <= 1;
+            document.getElementById('btnSellerNext').disabled = sellersPage >= totalPages;
+        } catch (e) { console.error(e); }
+    }
+
+    function onActPresetChange() {
+        const p = document.getElementById('afPreset').value;
+        document.getElementById('afMonthWrap').classList.toggle('d-none', p !== 'month');
+        document.getElementById('afFromWrap').classList.toggle('d-none', p !== 'custom');
+        document.getElementById('afToWrap').classList.toggle('d-none', p !== 'custom');
+        loadSellerActivities();
+    }
+
+    async function loadSellerActivities() {
+        const params = new URLSearchParams({
+            preset: document.getElementById('afPreset').value || '',
+            month: document.getElementById('afMonth').value || '',
+            date_from: document.getElementById('afFrom').value || '',
+            date_to: document.getElementById('afTo').value || '',
+            seller_id: document.getElementById('afSeller').value || 'all',
+            command: document.getElementById('afCmd').value || 'all',
+            status: document.getElementById('afStatus').value || 'all'
+        });
+        try {
+            const res = await fetch('/api/sales/activities?' + params.toString());
+            const data = await res.json();
+            const list = data.activities || [];
+            const tbody = document.getElementById('activitiesTbody');
+            if (!list.length) {
+                tbody.innerHTML = '<tr><td colspan="7" class="text-center text-muted py-4">Belum ada aktivitas seller sesuai filter.</td></tr>';
+                return;
+            }
+            tbody.innerHTML = list.map(a => {
+                const target = a.target_username ? '@' + a.target_username : (a.target_user_id ? 'ID ' + a.target_user_id : '-');
+                const pill = a.status === 'Success' ? 'pill-online' : (a.status === 'Pending' ? 'pill-sky' : 'pill-offline');
+                return `<tr>
+                    <td class="small font-monospace">${escapeHtml(a.date_wib)} ${escapeHtml(a.time_wib)}</td>
+                    <td><b>${escapeHtml(a.seller_name)}</b> <span class="text-muted small">(${escapeHtml(a.seller_id)})</span></td>
+                    <td><code>${escapeHtml(a.command)}</code></td>
+                    <td>${escapeHtml(target)}</td>
+                    <td>${a.months ? a.months + ' bln' : '-'}</td>
+                    <td><span class="status-pill ${pill}">${escapeHtml(a.status)}</span></td>
+                    <td class="small text-muted">${escapeHtml(a.note || '-')}</td>
+                </tr>`;
+            }).join('');
+        } catch (e) { console.error(e); }
+    }
+
+    async function loadSalesTransactions() {
+        const params = new URLSearchParams({
+            seller_id: document.getElementById('tfSeller').value || 'all',
+            status: document.getElementById('tfStatus').value || 'all',
+            date_from: document.getElementById('tfFrom').value || '',
+            date_to: document.getElementById('tfTo').value || ''
+        });
+        try {
+            const res = await fetch('/api/sales/transactions?' + params.toString());
+            const data = await res.json();
+            const list = data.transactions || [];
+            const tbody = document.getElementById('txsTbody');
+            if (!list.length) {
+                tbody.innerHTML = '<tr><td colspan="9" class="text-center text-muted py-4">Belum ada transaksi penjualan.</td></tr>';
+                return;
+            }
+            tbody.innerHTML = list.map(t => {
+                const target = t.target_username ? '@' + t.target_username : ('ID ' + t.target_user_id);
+                const isPro = String(t.plan || '').toLowerCase().includes('pro');
+                const pill = t.status === 'Success' ? 'pill-online' : 'pill-offline';
+                const nextSt = t.status === 'Success' ? 'Cancelled' : 'Success';
+                const btnLabel = t.status === 'Success' ? 'Batalkan' : 'Pulihkan';
+                return `<tr>
+                    <td class="font-monospace small fw-semibold">${escapeHtml(t.transaction_id)}</td>
+                    <td class="small font-monospace">${escapeHtml(t.date_wib)} ${escapeHtml(t.time_wib)}</td>
+                    <td><b>${escapeHtml(t.seller_name)}</b> <span class="text-muted small">(${escapeHtml(t.seller_id)})</span></td>
+                    <td>${escapeHtml(target)}</td>
+                    <td><span class="status-pill ${isPro ? 'pill-blue' : 'pill-sky'}">${isPro ? 'Riaa Pro' : 'Riaa'} (${t.months} bln)</span></td>
+                    <td class="fw-bold text-primary">${fmtRp(t.price)}</td>
+                    <td><span class="status-pill ${pill}">${escapeHtml(t.status)}</span></td>
+                    <td>${t.status === 'Success' ? fmtSettlementBadge(t.settlement_status, t.settlement_id) : '<span class="text-muted small">-</span>'}</td>
+                    <td class="text-end">
+                        <div class="btn-group btn-group-sm">
+                            ${t.status === 'Success' ? `<button class="btn btn-outline-blue" title="Edit Durasi Bulan" onclick="editTxMonths('${escapeHtml(t.transaction_id)}', ${t.months})"><i class="bi bi-pencil"></i> Bln</button>` : ''}
+                            <button class="btn ${t.status === 'Success' ? 'btn-outline-danger' : 'btn-outline-success'}" onclick="updateTxStatus('${escapeHtml(t.transaction_id)}','${nextSt}')">${btnLabel}</button>
+                        </div>
+                    </td>
+                </tr>`;
+            }).join('');
+        } catch (e) { console.error(e); }
+    }
+
+    async function editTxMonths(txId, curMonths) {
+        const val = prompt(`Ubah durasi bulan untuk transaksi ${txId} (saat ini ${curMonths} bulan).\nMasukkan jumlah bulan yang benar (1–12).\nMasa aktif buyer akan otomatis disesuaikan tanpa perlu login ulang:`, String(curMonths));
+        if (val === null) return;
+        const m = parseInt(val.trim(), 10);
+        if (isNaN(m) || m < 1 || m > 12) { showToast('Durasi bulan harus angka 1 sampai 12!', false); return; }
+        if (m === curMonths) return;
+        const r = await postForm('/api/sales/transactions/edit_months', { transaction_id: txId, months: m });
+        if (r) { showToast(r.message, r.success); loadSalesTransactions(); loadSalesOverview(); loadSellersList(sellersPage); }
+    }
+
+    async function loadPendingAdjustments() {
+        try {
+            const res = await fetch('/api/sales/adjustments?status=Pending');
+            const data = await res.json();
+            const list = data.adjustments || [];
+            const card = document.getElementById('pendingAdjCard');
+            document.getElementById('pendingAdjCount').textContent = list.length;
+            if (!list.length) { card.classList.add('d-none'); return; }
+            card.classList.remove('d-none');
+            document.getElementById('pendingAdjTbody').innerHTML = list.map(a => {
+                const target = a.target_username ? '@' + a.target_username : ('ID ' + a.target_user_id);
+                const change = a.kind === 'change_months'
+                    ? `<b>${a.old_months} bln</b> (${fmtRp(a.old_price)}) → <b class="text-primary">${a.new_months} bln</b> (${fmtRp(a.new_price)})`
+                    : `<span class="text-danger fw-semibold">Batal &amp; Cabut Akses</span> (${fmtRp(a.old_price)} → Rp0)`;
+                return `<tr>
+                    <td class="font-monospace fw-bold text-primary">${escapeHtml(a.adjustment_id)}</td>
+                    <td class="font-monospace small">${escapeHtml(a.transaction_id)}</td>
+                    <td><b>${escapeHtml(a.seller_name)}</b> <span class="text-muted small">(${escapeHtml(a.seller_id)})</span></td>
+                    <td>${escapeHtml(target)}</td>
+                    <td class="small">${change}</td>
+                    <td class="small text-muted">${escapeHtml(a.requested_at)}</td>
+                    <td class="text-end">
+                        <div class="btn-group btn-group-sm">
+                            <button class="btn btn-success" onclick="handleAdjustmentAction('${escapeHtml(a.adjustment_id)}','approve')"><i class="bi bi-check-lg me-1"></i> Setujui</button>
+                            <button class="btn btn-outline-danger" onclick="handleAdjustmentAction('${escapeHtml(a.adjustment_id)}','reject')"><i class="bi bi-x-lg"></i> Tolak</button>
+                        </div>
+                    </td>
+                </tr>`;
+            }).join('');
+        } catch (e) { console.error(e); }
+    }
+
+    async function handleAdjustmentAction(adjId, action) {
+        const msg = action === 'approve'
+            ? `Setujui pengajuan koreksi ${adjId}? Akses/masa aktif buyer dan tagihan seller akan otomatis disesuaikan.`
+            : `Tolak pengajuan koreksi ${adjId}?`;
+        if (!confirm(msg)) return;
+        const r = await postForm('/api/sales/adjustments/action', { adjustment_id: adjId, action });
+        if (r) {
+            showToast(r.message, r.success);
+            loadPendingAdjustments();
+            loadSalesTransactions();
+            loadSellersList(sellersPage);
+            loadSalesOverview();
+            if (currentSellerDetailId) reloadSellerDetail();
+        }
+    }
+
+    function fmtRemainingSecs(sec) {
+        sec = Math.max(0, Number(sec || 0));
+        const d = Math.floor(sec / 86400);
+        const h = Math.floor((sec % 86400) / 3600);
+        const m = Math.floor((sec % 3600) / 60);
+        if (d > 0 && h > 0) return `${d} hari ${h} jam`;
+        if (d > 0) return `${d} hari`;
+        if (h > 0) return `${h} jam ${m} mnt`;
+        return `${Math.max(1, m)} mnt`;
+    }
+
+    async function loadPendingTransfers() {
+        try {
+            const res = await fetch('/api/sales/transfers?status=Pending');
+            const data = await res.json();
+            const list = data.transfers || [];
+            const card = document.getElementById('pendingTrfCard');
+            document.getElementById('pendingTrfCount').textContent = list.length;
+            if (!list.length) { card.classList.add('d-none'); return; }
+            card.classList.remove('d-none');
+            document.getElementById('pendingTrfTbody').innerHTML = list.map(t => {
+                const newDisp = t.new_username ? `@${escapeHtml(t.new_username)} (${t.new_user_id})` : String(t.new_user_id);
+                const isOnlineWarn = String(t.old_status_note || '').includes('Online');
+                return `<tr>
+                    <td class="font-monospace fw-bold text-primary">${escapeHtml(t.transfer_id)}</td>
+                    <td><b>${escapeHtml(t.requester_name)}</b>${t.seller_id ? ` <span class="text-muted small">(${escapeHtml(t.seller_id)})</span>` : ''}</td>
+                    <td class="font-monospace">${t.old_user_id}</td>
+                    <td><span class="status-pill ${isOnlineWarn ? 'pill-offline' : 'pill-online'}">${escapeHtml(t.old_status_note)}</span></td>
+                    <td class="font-monospace">${newDisp}</td>
+                    <td><span class="status-pill ${String(t.plan || '').toLowerCase().includes('pro') ? 'pill-blue' : 'pill-sky'}">${String(t.plan || '').toLowerCase().includes('pro') ? 'RIAA PRO' : 'RIAA'}</span> <b class="small">${fmtRemainingSecs(t.remaining_secs)}</b></td>
+                    <td class="text-end">
+                        <div class="btn-group btn-group-sm">
+                            <button class="btn btn-success" onclick="handleTransferAction('${escapeHtml(t.transfer_id)}','approve')"><i class="bi bi-check-lg me-1"></i> Setujui Pindah</button>
+                            <button class="btn btn-outline-danger" onclick="handleTransferAction('${escapeHtml(t.transfer_id)}','reject')"><i class="bi bi-x-lg"></i> Tolak</button>
+                        </div>
+                    </td>
+                </tr>`;
+            }).join('');
+        } catch (e) { console.error(e); }
+    }
+
+    async function handleTransferAction(trfId, action) {
+        const msg = action === 'approve'
+            ? `Setujui pindah akun ${trfId}? Akun lama akan dicabut & sisa masa aktif + settingan dipindahkan ke akun baru (tagihan seller Rp0).`
+            : `Tolak pengajuan pindah akun ${trfId}?`;
+        if (!confirm(msg)) return;
+        const r = await postForm('/api/sales/transfers/action', { transfer_id: trfId, action });
+        if (r) {
+            showToast(r.message, r.success);
+            loadPendingTransfers();
+            loadClients();
+            loadStats();
+        }
+    }
+
+    async function loadSettlementsList() {
+        try {
+            const sellerId = document.getElementById('stfSeller')?.value || 'all';
+            const status = document.getElementById('stfStatus')?.value || 'all';
+            const [resAll, resPend] = await Promise.all([
+                fetch(`/api/sales/settlements?seller_id=${encodeURIComponent(sellerId)}&status=${encodeURIComponent(status)}`),
+                fetch('/api/sales/settlements?status=Pending')
+            ]);
+            const dataAll = await resAll.json();
+            const dataPend = await resPend.json();
+
+            // Pending alert card
+            const pendList = dataPend.settlements || [];
+            const pendCard = document.getElementById('pendingSettleCard');
+            document.getElementById('pendingSettleCount').textContent = pendList.length;
+            if (pendList.length > 0) {
+                pendCard.classList.remove('d-none');
+                document.getElementById('pendingSettleTbody').innerHTML = pendList.map(st => `<tr>
+                    <td class="font-monospace fw-bold text-primary">${escapeHtml(st.settlement_id)}</td>
+                    <td><b>${escapeHtml(st.seller_name)}</b> <span class="text-muted small">(${escapeHtml(st.seller_id)})</span></td>
+                    <td class="fw-semibold">${escapeHtml(fmtPeriodRange(st.period_start, st.period_end))}</td>
+                    <td>${st.tx_count} trx</td>
+                    <td class="fw-bold text-primary">${fmtRp(st.amount)}</td>
+                    <td class="small text-muted">${escapeHtml(st.requested_at)}</td>
+                    <td class="text-end">
+                        <div class="btn-group btn-group-sm">
+                            <button class="btn btn-success" onclick="handleSettlementAction('${escapeHtml(st.settlement_id)}','approve')"><i class="bi bi-check-lg me-1"></i> Konfirmasi Lunas</button>
+                            <button class="btn btn-outline-danger" onclick="handleSettlementAction('${escapeHtml(st.settlement_id)}','reject')"><i class="bi bi-x-lg"></i> Tolak</button>
+                        </div>
+                    </td>
+                </tr>`).join('');
+            } else {
+                pendCard.classList.add('d-none');
+            }
+
+            // Full history table
+            const allList = dataAll.settlements || [];
+            const tbody = document.getElementById('settlementsTbody');
+            if (!tbody) return;
+            if (!allList.length) {
+                tbody.innerHTML = '<tr><td colspan="8" class="text-center text-muted py-4">Belum ada riwayat setoran seller.</td></tr>';
+            } else {
+                tbody.innerHTML = allList.map(st => {
+                    const actionHtml = st.status === 'Pending'
+                        ? `<div class="btn-group btn-group-sm">
+                            <button class="btn btn-success" onclick="handleSettlementAction('${escapeHtml(st.settlement_id)}','approve')">Lunas</button>
+                            <button class="btn btn-outline-danger" onclick="handleSettlementAction('${escapeHtml(st.settlement_id)}','reject')">Tolak</button>
+                           </div>`
+                        : `<button class="btn btn-sm btn-outline-blue" onclick="openSellerDetail('${escapeHtml(st.seller_id)}')">Detail</button>`;
+                    return `<tr>
+                        <td class="font-monospace fw-semibold text-primary">${escapeHtml(st.settlement_id)}</td>
+                        <td><b>${escapeHtml(st.seller_name)}</b> <span class="text-muted small">(${escapeHtml(st.seller_id)})</span></td>
+                        <td class="fw-semibold">${escapeHtml(fmtPeriodRange(st.period_start, st.period_end))}</td>
+                        <td>${st.tx_count} trx</td>
+                        <td class="fw-bold text-primary">${fmtRp(st.amount)}</td>
+                        <td>${fmtSettlementBadge(st.status, '')}</td>
+                        <td class="small text-muted">${escapeHtml(st.confirmed_at || st.requested_at)}</td>
+                        <td class="text-end">${actionHtml}</td>
+                    </tr>`;
+                }).join('');
+            }
+        } catch (e) { console.error(e); }
+    }
+
+    async function handleSettlementAction(settlementId, action) {
+        const label = action === 'approve' ? `Konfirmasi setoran ${settlementId} sebagai LUNAS?` : `Tolak pengajuan setoran ${settlementId}? Tagihan akan dikembalikan ke seller.`;
+        if (!confirm(label)) return;
+        const r = await postForm('/api/sales/settlements/action', { settlement_id: settlementId, action });
+        if (r) {
+            showToast(r.message, r.success);
+            loadSettlementsList();
+            loadSellersList(sellersPage);
+            loadSalesOverview();
+            if (currentSellerDetailId) reloadSellerDetail();
+        }
+    }
+
+    async function updateTxStatus(txId, status) {
+        const msg = status === 'Cancelled'
+            ? `Batalkan transaksi ${txId}?\n\nAkses/masa aktif buyer juga akan otomatis di-rollback dan tagihan seller dikurangi.`
+            : `Pulihkan status transaksi ${txId} menjadi ${status}?`;
+        if (!confirm(msg)) return;
+        const r = await postForm('/api/sales/transactions/status', { transaction_id: txId, status, rollback: status === 'Cancelled' ? 'true' : 'false' });
+        if (r) { showToast(r.message, r.success); loadSalesTransactions(); loadSalesOverview(); loadSellersList(sellersPage); }
+    }
+
+    // ==================== STATISTIK BULANAN (JAN-DES) ====================
+    async function loadMonthlySales() {
+        const year = document.getElementById('msYear').value;
+        const month = document.getElementById('msMonth').value;
+        try {
+            const res = await fetch(`/api/sales/monthly?year=${year}&month=${month}`);
+            if (res.status === 401) { window.location.href = '/login'; return; }
+            const data = await res.json();
+            if (!data.success || !data.report) return;
+            const r = data.report;
+
+            document.querySelectorAll('.msLabelMonth').forEach(el => el.textContent = `${r.month_name} ${r.year}`);
+            document.getElementById('msYearLbl').textContent = r.year;
+            document.getElementById('msChartYear').textContent = r.year;
+            document.getElementById('msRev').textContent = fmtRp(r.total_revenue);
+            document.getElementById('msAvg').textContent = fmtRp(r.avg_transaction_value);
+            document.getElementById('msSuccess').textContent = r.total_success;
+            document.getElementById('msFailed').textContent = r.total_failed;
+            document.getElementById('msSellers').textContent = r.active_sellers_count;
+            document.getElementById('msSmall').textContent = r.small_sold;
+            document.getElementById('msPro').textContent = r.smallpro_sold;
+
+            const c = r.comparison;
+            document.getElementById('msYtd').textContent = fmtRp(c.ytd_revenue);
+            document.getElementById('msMom').textContent = `${c.mom_growth_pct >= 0 ? '+' : ''}${c.mom_growth_pct}%`;
+            document.getElementById('msYoy').textContent = `${c.yoy_growth_pct >= 0 ? '+' : ''}${c.yoy_growth_pct}%`;
+
+            document.getElementById('cmpCur').textContent = fmtRp(c.current_month_revenue);
+            document.getElementById('cmpPrev').textContent = fmtRp(c.prev_month_revenue);
+            document.getElementById('cmpMomBadge').textContent = `${c.mom_growth_pct >= 0 ? '+' : ''}${c.mom_growth_pct}%`;
+            document.getElementById('cmpCurYoy').textContent = fmtRp(c.current_month_revenue);
+            document.getElementById('cmpPrevYoy').textContent = fmtRp(c.same_month_prev_year_revenue);
+            document.getElementById('cmpYoyBadge').textContent = `${c.yoy_growth_pct >= 0 ? '+' : ''}${c.yoy_growth_pct}%`;
+            document.getElementById('cmpBestRev').textContent = c.highest_revenue_amount > 0 ? `${c.highest_revenue_month} (${fmtRp(c.highest_revenue_amount)})` : '-';
+            document.getElementById('cmpBestTx').textContent = c.highest_tx_count > 0 ? `${c.highest_tx_month} (${c.highest_tx_count} trx)` : '-';
+
+            // 12-Month Jan-Dec Chart
+            const selIdx = r.month - 1;
+            const barColors = r.yearly_series.map((_, idx) => idx === selIdx ? '#1d4ed8' : '#60a5fa');
+            upsertChart('monthly12', 'chartMonthly12', {
+                type: 'bar',
+                data: {
+                    labels: r.yearly_series.map(m => m.label),
+                    datasets: [{ label: 'Omzet (Rp)', data: r.yearly_series.map(m => m.revenue), backgroundColor: barColors, borderRadius: 8 }]
+                },
+                options: {
+                    responsive: true, maintainAspectRatio: false,
+                    plugins: { legend: { display: false }, tooltip: { callbacks: { label: ctx => fmtRp(ctx.raw) } } },
+                    scales: { y: { beginAtZero: true, ticks: { callback: v => fmtRp(v) } } }
+                }
+            });
+
+            // Ranking table
+            const rTbody = document.getElementById('msRankingTbody');
+            if (!r.ranking.length) {
+                rTbody.innerHTML = '<tr><td colspan="8" class="text-center text-muted py-4">Belum ada penjualan pada bulan ini.</td></tr>';
+            } else {
+                rTbody.innerHTML = r.ranking.map(row => `<tr>
+                    <td><span class="status-pill ${row.rank === 1 ? 'pill-blue' : 'pill-gray'}">#${row.rank}</span></td>
+                    <td class="fw-semibold">${escapeHtml(row.seller_name)}</td>
+                    <td class="font-monospace">${escapeHtml(row.seller_id)}</td>
+                    <td class="fw-bold">${row.total_transactions}</td>
+                    <td>${row.small_sold}</td>
+                    <td>${row.smallpro_sold}</td>
+                    <td class="fw-bold text-primary">${fmtRp(row.total_revenue)}</td>
+                    <td class="text-end"><button class="btn btn-sm btn-outline-blue" onclick="openSellerDetail('${escapeHtml(row.seller_id)}')">Detail</button></td>
+                </tr>`).join('');
+            }
+
+            // Monthly transactions table
+            const tTbody = document.getElementById('msTxTbody');
+            if (!r.transactions.length) {
+                tTbody.innerHTML = '<tr><td colspan="8" class="text-center text-muted py-4">Belum ada transaksi pada bulan ini.</td></tr>';
+            } else {
+                tTbody.innerHTML = r.transactions.map(t => {
+                    const target = t.target_username ? '@' + t.target_username : ('ID ' + t.target_user_id);
+                    const isPro = String(t.plan || '').toLowerCase().includes('pro');
+                    return `<tr>
+                        <td class="small font-monospace">${escapeHtml(t.date_wib)} ${escapeHtml(t.time_wib)}</td>
+                        <td class="fw-semibold">${escapeHtml(t.seller_name)}</td>
+                        <td class="font-monospace small">${escapeHtml(t.seller_id)}</td>
+                        <td>${escapeHtml(target)}</td>
+                        <td><code>${escapeHtml(t.command)}</code></td>
+                        <td><span class="status-pill ${isPro ? 'pill-blue' : 'pill-sky'}">${isPro ? 'Riaa Pro' : 'Riaa'} (${t.months} bln)</span></td>
+                        <td class="fw-bold text-primary">${fmtRp(t.price)}</td>
+                        <td><span class="status-pill ${t.status === 'Success' ? 'pill-online' : 'pill-offline'}">${escapeHtml(t.status)}</span></td>
+                    </tr>`;
+                }).join('');
+            }
+        } catch (e) { console.error(e); }
+    }
+
+    // ==================== HARGA PLAN ====================
+    async function loadPlanPrices() {
+        try {
+            const res = await fetch('/api/sales/prices');
+            const data = await res.json();
+            if (!data.success || !data.prices) return;
+            const p = data.prices;
+            document.getElementById('priceSmallInput').value = p.small;
+            document.getElementById('priceSmallProInput').value = p.smallpro;
+            document.getElementById('priceSmallDisp').textContent = fmtRp(p.small);
+            document.getElementById('priceProDisp').textContent = fmtRp(p.smallpro);
+            document.getElementById('priceUpdatedAt').textContent = p.updated_at || '-';
+        } catch (e) { console.error(e); }
+    }
+
+    document.getElementById('planPricesForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const small = Number(document.getElementById('priceSmallInput').value);
+        const smallpro = Number(document.getElementById('priceSmallProInput').value);
+        if (isNaN(small) || isNaN(smallpro) || small < 0 || smallpro < 0) {
+            showToast('Harga plan tidak boleh negatif!', false);
+            return;
+        }
+        const r = await postForm('/api/sales/prices', { small, smallpro });
+        if (r) { showToast(r.message, r.success); loadPlanPrices(); }
+    });
+
+    // ==================== DETAIL SELLER MODAL ====================
+    async function openSellerDetail(sellerId) {
+        currentSellerDetailId = sellerId;
+        document.getElementById('sdFilterMonth').value = '0';
+        await reloadSellerDetail();
+        new bootstrap.Modal(document.getElementById('sellerDetailModal')).show();
+    }
+
+    async function reloadSellerDetail() {
+        if (!currentSellerDetailId) return;
+        const year = document.getElementById('sdFilterYear').value;
+        const month = document.getElementById('sdFilterMonth').value;
+        try {
+            const res = await fetch(`/api/sales/sellers/${encodeURIComponent(currentSellerDetailId)}?year=${year}&month=${month}`);
+            const data = await res.json();
+            if (!data.success || !data.detail) { showToast(data.message || 'Gagal memuat detail seller', false); return; }
+            const d = data.detail;
+            const s = d.seller;
+            currentSellerStatus = s.status;
+
+            document.getElementById('sdTitleName').textContent = s.name;
+            document.getElementById('sdTitleMeta').textContent = `${s.seller_id} • Telegram ID: ${s.telegram_user_id}`;
+            document.getElementById('sdId').textContent = s.seller_id;
+            document.getElementById('sdTgId').textContent = s.telegram_user_id;
+            document.getElementById('sdUname').textContent = s.username ? '@' + s.username : '-';
+            document.getElementById('sdReg').textContent = s.registered_at;
+            const badge = document.getElementById('sdStatusBadge');
+            badge.className = 'status-pill ' + (s.status === 'Active' ? 'pill-online' : 'pill-offline');
+            badge.textContent = s.status;
+            document.getElementById('sdToggleStatusBtn').textContent = s.status === 'Active' ? 'Nonaktifkan' : 'Aktifkan';
+
+            document.getElementById('sdDue').textContent = fmtRp(s.amount_due);
+            document.getElementById('sdTotalRev').textContent = fmtRp(s.total_revenue);
+            document.getElementById('sdPaid').textContent = fmtRp(s.paid_amount);
+
+            const sdPeriodEl = document.getElementById('sdUnpaidPeriod');
+            if ((d.unpaid_tx_count || 0) > 0) {
+                sdPeriodEl.innerHTML = `<i class="bi bi-calendar-range text-primary me-1"></i> Periode belum disetor: <b>${escapeHtml(fmtPeriodRange(d.unpaid_period_start, d.unpaid_period_end))}</b> (${d.unpaid_tx_count} trx • ${fmtRp(d.unpaid_amount)})`;
+            } else if (d.pending_settlement) {
+                sdPeriodEl.innerHTML = `<i class="bi bi-hourglass-split text-warning me-1"></i> Menunggu konfirmasi setoran.`;
+            } else {
+                sdPeriodEl.innerHTML = `<i class="bi bi-check-circle-fill text-success me-1"></i> Semua penjualan sudah lunas.`;
+            }
+
+            const pendBan = document.getElementById('sdPendingBanner');
+            if (d.pending_settlement) {
+                const p = d.pending_settlement;
+                pendBan.classList.remove('d-none');
+                pendBan.innerHTML = `<div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
+                    <div><b>⏳ Pengajuan ${escapeHtml(p.settlement_id)}</b><br>Periode <b>${escapeHtml(fmtPeriodRange(p.period_start, p.period_end))}</b> (${p.tx_count} trx • <b>${fmtRp(p.amount)}</b>)</div>
+                    <div class="btn-group btn-group-sm">
+                        <button class="btn btn-success" onclick="handleSettlementAction('${escapeHtml(p.settlement_id)}','approve')">✅ Lunas</button>
+                        <button class="btn btn-outline-danger" onclick="handleSettlementAction('${escapeHtml(p.settlement_id)}','reject')">❌ Tolak</button>
+                    </div>
+                </div>`;
+            } else {
+                pendBan.classList.add('d-none');
+            }
+
+            const markAllBtn = document.getElementById('sdMarkAllBtn');
+            if (markAllBtn) markAllBtn.disabled = (s.amount_due || 0) <= 0;
+
+            document.getElementById('sdSuccess').textContent = d.success_count;
+            document.getElementById('sdFailed').textContent = d.failed_count;
+            document.getElementById('sdSmall').textContent = d.small_sold;
+            document.getElementById('sdPro').textContent = d.smallpro_sold;
+            document.getElementById('sdAvg').textContent = fmtRp(d.avg_transaction);
+            document.getElementById('sdMonthRev').textContent = fmtRp(d.month_revenue);
+
+            upsertChart('sellerDetailMonth', 'chartSellerDetailMonth', {
+                type: 'bar',
+                data: {
+                    labels: d.monthly_performance.map(m => m.label.slice(0, 3)),
+                    datasets: [
+                        { label: 'Omzet (Rp)', data: d.monthly_performance.map(m => m.revenue), backgroundColor: '#2563eb', borderRadius: 6, yAxisID: 'y' },
+                        { label: 'Transaksi', data: d.monthly_performance.map(m => m.transactions), type: 'line', borderColor: '#10b981', tension: 0.3, yAxisID: 'y1' }
+                    ]
+                },
+                options: {
+                    responsive: true, maintainAspectRatio: false,
+                    scales: { y: { beginAtZero: true, position: 'left' }, y1: { beginAtZero: true, position: 'right', grid: { drawOnChartArea: false }, ticks: { precision: 0 } } }
+                }
+            });
+
+            const txTb = document.getElementById('sdTxTbody');
+            txTb.innerHTML = d.transactions.length ? d.transactions.map(t => {
+                const target = t.target_username ? '@' + t.target_username : ('ID ' + t.target_user_id);
+                return `<tr>
+                    <td class="small font-monospace">${escapeHtml(t.date_wib)} ${escapeHtml(t.time_wib)}</td>
+                    <td class="small font-monospace">${escapeHtml(t.transaction_id)}</td>
+                    <td>${escapeHtml(target)}</td>
+                    <td>${String(t.plan || '').toLowerCase().includes('pro') ? 'Riaa Pro' : 'Riaa'} (${t.months} bln)</td>
+                    <td class="fw-bold text-primary">${fmtRp(t.price)}</td>
+                    <td><span class="status-pill ${t.status === 'Success' ? 'pill-online' : 'pill-offline'}">${escapeHtml(t.status)}</span></td>
+                    <td>${t.status === 'Success' ? fmtSettlementBadge(t.settlement_status, t.settlement_id) : '-'}</td>
+                </tr>`;
+            }).join('') : '<tr><td colspan="7" class="text-center text-muted py-3">Belum ada transaksi.</td></tr>';
+
+            const stlTb = document.getElementById('sdStlTbody');
+            const stls = d.settlements || [];
+            stlTb.innerHTML = stls.length ? stls.map(st => `<tr>
+                <td class="small font-monospace fw-bold text-primary">${escapeHtml(st.settlement_id)}</td>
+                <td class="fw-semibold">${escapeHtml(fmtPeriodRange(st.period_start, st.period_end))}</td>
+                <td>${st.tx_count} trx</td>
+                <td class="fw-bold text-primary">${fmtRp(st.amount)}</td>
+                <td>${fmtSettlementBadge(st.status, '')}</td>
+                <td class="small text-muted">${escapeHtml(st.confirmed_at || st.requested_at)}</td>
+            </tr>`).join('') : '<tr><td colspan="6" class="text-center text-muted py-3">Belum ada riwayat setoran.</td></tr>';
+
+            const actTb = document.getElementById('sdActTbody');
+            actTb.innerHTML = d.activities.length ? d.activities.map(a => {
+                const target = a.target_username ? '@' + a.target_username : (a.target_user_id ? 'ID ' + a.target_user_id : '-');
+                return `<tr>
+                    <td class="small font-monospace">${escapeHtml(a.date_wib)} ${escapeHtml(a.time_wib)}</td>
+                    <td><code>${escapeHtml(a.command)}</code></td>
+                    <td>${escapeHtml(target)}</td>
+                    <td><span class="status-pill ${a.status === 'Success' ? 'pill-online' : 'pill-offline'}">${escapeHtml(a.status)}</span></td>
+                    <td class="small text-muted">${escapeHtml(a.note || '-')}</td>
+                </tr>`;
+            }).join('') : '<tr><td colspan="5" class="text-center text-muted py-3">Belum ada aktivitas.</td></tr>';
+        } catch (e) { console.error(e); }
+    }
+
+    function switchSdTab(t) {
+        document.getElementById('sdBtnTx').classList.toggle('active', t === 'tx');
+        document.getElementById('sdBtnStl').classList.toggle('active', t === 'stl');
+        document.getElementById('sdBtnAct').classList.toggle('active', t === 'act');
+        document.getElementById('sdPaneTx').classList.toggle('d-none', t !== 'tx');
+        document.getElementById('sdPaneStl').classList.toggle('d-none', t !== 'stl');
+        document.getElementById('sdPaneAct').classList.toggle('d-none', t !== 'act');
+    }
+
+    async function toggleCurrentSellerStatus() {
+        if (!currentSellerDetailId) return;
+        const next = currentSellerStatus === 'Active' ? 'Inactive' : 'Active';
+        const r = await postForm('/api/sales/sellers/status', { seller_id: currentSellerDetailId, status: next });
+        if (r) { showToast(r.message, r.success); reloadSellerDetail(); loadSellersList(sellersPage); loadSalesOverview(); }
+    }
+
+    async function recordSellerPay(markAll) {
+        if (!currentSellerDetailId) return;
+        if (markAll && !confirm('Tandai seluruh tagihan belum disetor seller ini sebagai LUNAS dan simpan riwayat periodenya?')) return;
+        const r = await postForm('/api/sales/sellers/pay', {
+            seller_id: currentSellerDetailId,
+            amount: '0',
+            mark_all: markAll ? 'true' : 'false'
+        });
+        if (r) {
+            showToast(r.message, r.success);
+            reloadSellerDetail();
+            loadSellersList(sellersPage);
+            loadSettlementsList();
+        }
+    }
+
+    function exportSalesCsv(kind) {
+        const p = new URLSearchParams({ kind });
+        if (kind === 'monthly' || kind === 'yearly') {
+            p.set('year', document.getElementById('msYear').value);
+            p.set('month', document.getElementById('msMonth').value);
+        } else if (kind === 'sellers') {
+            p.set('status', document.getElementById('sfStatus').value);
+            p.set('date_from', document.getElementById('sfFrom').value);
+            p.set('date_to', document.getElementById('sfTo').value);
+        } else if (kind === 'transactions') {
+            p.set('seller_id', document.getElementById('tfSeller').value);
+            p.set('status', document.getElementById('tfStatus').value);
+            p.set('date_from', document.getElementById('tfFrom').value);
+            p.set('date_to', document.getElementById('tfTo').value);
+        }
+        window.location.href = '/api/sales/export?' + p.toString();
+    }
+
+    function exportCurrentSellerCsv() {
+        if (!currentSellerDetailId) return;
+        const p = new URLSearchParams({
+            kind: 'seller_detail',
+            seller_id: currentSellerDetailId,
+            year: document.getElementById('sdFilterYear').value,
+            month: document.getElementById('sdFilterMonth').value
+        });
+        window.location.href = '/api/sales/export?' + p.toString();
+    }
+
+    async function resetAllSalesData() {
+        const typed = prompt(
+            'PERINGATAN: Tindakan ini akan menghapus SEMUA data penjualan kembali ke 0:\n' +
+            '• Daftar Seller, Transaksi, Aktivitas Command, Riwayat Setoran & Koreksi\n' +
+            '• Nomor urut direset ke SLR-0001 / STL-0001\n\n' +
+            'Data userbot client, masa aktif buyer, dan harga plan TIDAK ikut terhapus.\n\n' +
+            'Ketik RESET (huruf besar semua) untuk melanjutkan:'
+        );
+        if (typed === null) return;
+        if (typed.trim() !== 'RESET') {
+            showToast('Konfirmasi dibatalkan. Anda harus mengetik tepat RESET.', false);
+            return;
+        }
+        if (!confirm('Konfirmasi terakhir: yakin ingin mereset seluruh data penjualan dari 0?')) return;
+        const r = await postForm('/api/sales/reset_all', { confirm: 'RESET' });
+        if (r) {
+            showToast(r.message, r.success);
+            if (r.success) {
+                loadSalesOverview();
+                loadSellersList(1);
+                loadSettlementsList();
+                loadPendingAdjustments();
+                loadSellerActivities();
+                loadSalesTransactions();
+            }
+        }
+    }
+
+    // Init
+    loadStats();
+    setInterval(loadStats, 15000);
+</script>
+</body>
+</html>

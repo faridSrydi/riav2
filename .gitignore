@@ -1,0 +1,9 @@
+/target
+.env
+*.session
+*.session-journal
+vc-sidecar/.venv
+vc-sidecar/__pycache__
+vc-sidecar/.pytest_cache
+downloads/
+tmp/

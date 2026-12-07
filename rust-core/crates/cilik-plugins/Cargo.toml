@@ -1,0 +1,30 @@
+[package]
+name = "cilik-plugins"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+cilik-config.workspace = true
+cilik-copy.workspace = true
+cilik-db.workspace = true
+cilik-session.workspace = true
+cilik-vc-client.workspace = true
+dashmap.workspace = true
+grammers-client.workspace = true
+grammers-mtsender.workspace = true
+grammers-session.workspace = true
+grammers-tl-types.workspace = true
+image.workspace = true
+qrcode.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true

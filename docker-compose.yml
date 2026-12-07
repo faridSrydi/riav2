@@ -1,0 +1,49 @@
+services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru", "--save", ""]
+
+  vc-sidecar:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.vc
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      - VC_SIDECAR_HOST=0.0.0.0
+      - VC_SIDECAR_PORT=9002
+    volumes:
+      - ./resources:/app/resources:ro
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+
+  ria-server:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.rust
+    restart: unless-stopped
+    depends_on:
+      - redis
+      - vc-sidecar
+    env_file: .env
+    environment:
+      - REDIS_URL=redis://redis:6379/1
+      - VC_SIDECAR_URL=http://vc-sidecar:9002
+      - RESOURCES_DIR=/app/resources
+      - WEB_PORT=8001
+    ports:
+      - "${WEB_PORT:-8001}:8001"
+    volumes:
+      - ./resources:/app/resources:ro
+      - ./templates:/app/templates:ro
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    deploy:
+      resources:
+        limits:
+          memory: 2.5G

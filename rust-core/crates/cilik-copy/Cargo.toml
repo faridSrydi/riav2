@@ -1,0 +1,19 @@
+[package]
+name = "cilik-copy"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dashmap.workspace = true
+grammers-client.workspace = true
+grammers-session.workspace = true
+grammers-tl-types.workspace = true
+rand.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true

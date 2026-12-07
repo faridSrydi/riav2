@@ -1,0 +1,22 @@
+[package]
+name = "cilik-bot"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+cilik-auth.workspace = true
+cilik-config.workspace = true
+cilik-db.workspace = true
+cilik-plugins.workspace = true
+dashmap.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true

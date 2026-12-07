@@ -1,0 +1,23 @@
+[package]
+name = "cilik-server"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "cilik-server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+cilik-auth.workspace = true
+cilik-bot.workspace = true
+cilik-config.workspace = true
+cilik-copy.workspace = true
+cilik-db.workspace = true
+cilik-plugins.workspace = true
+cilik-vc-client.workspace = true
+cilik-web.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

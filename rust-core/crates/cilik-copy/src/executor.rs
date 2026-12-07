@@ -1,0 +1,717 @@
+use crate::parser::TelegramLink;
+use crate::pipeline::{CopyEngine, TransferProgress};
+use anyhow::{anyhow, Context, Result};
+use grammers_client::message::{InputMessage, Message};
+use grammers_client::Client;
+use grammers_session::types::{PeerId, PeerRef};
+use grammers_tl_types as tl;
+use rand::Rng;
+use tracing::{debug, info};
+
+/// Extracted downloadable media descriptor from a raw Telegram `MessageMedia`.
+#[derive(Debug, Clone)]
+pub enum ExtractedMedia {
+    Photo {
+        location: tl::enums::InputFileLocation,
+        dc_id: i32,
+        size: u64,
+        spoiler: bool,
+    },
+    Document {
+        location: tl::enums::InputFileLocation,
+        dc_id: i32,
+        size: u64,
+        mime_type: String,
+        file_name: String,
+        attributes: Vec<tl::enums::DocumentAttribute>,
+        is_video: bool,
+        is_voice: bool,
+        spoiler: bool,
+        thumb_loc: Option<(tl::enums::InputFileLocation, i32)>,
+    },
+}
+
+/// Inspect a raw Telegram `Message` and extract its downloadable media metadata.
+pub fn extract_media_from_raw(raw: &tl::enums::Message) -> Option<ExtractedMedia> {
+    let tl::enums::Message::Message(msg) = raw else {
+        return None;
+    };
+    let media = msg.media.as_ref()?;
+    extract_from_message_media(media)
+}
+
+pub fn extract_from_message_media(media: &tl::enums::MessageMedia) -> Option<ExtractedMedia> {
+    match media {
+        tl::enums::MessageMedia::Photo(mp) => {
+            let tl::enums::Photo::Photo(photo) = mp.photo.as_ref()? else {
+                return None;
+            };
+            // Pick largest photo size
+            let mut best_type = String::new();
+            let mut best_size: u64 = 0;
+            for sz in &photo.sizes {
+                match sz {
+                    tl::enums::PhotoSize::Size(s) => {
+                        if s.size as u64 >= best_size {
+                            best_size = s.size as u64;
+                            best_type = s.r#type.clone();
+                        }
+                    }
+                    tl::enums::PhotoSize::Progressive(p) => {
+                        let max_sz = p.sizes.last().copied().unwrap_or(0) as u64;
+                        if max_sz >= best_size {
+                            best_size = max_sz;
+                            best_type = p.r#type.clone();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if best_type.is_empty() {
+                return None;
+            }
+            Some(ExtractedMedia::Photo {
+                location: tl::enums::InputFileLocation::InputPhotoFileLocation(
+                    tl::types::InputPhotoFileLocation {
+                        id: photo.id,
+                        access_hash: photo.access_hash,
+                        file_reference: photo.file_reference.clone(),
+                        thumb_size: best_type,
+                    },
+                ),
+                dc_id: photo.dc_id,
+                size: best_size,
+                spoiler: mp.spoiler,
+            })
+        }
+        tl::enums::MessageMedia::Document(md) => {
+            let tl::enums::Document::Document(doc) = md.document.as_ref()? else {
+                return None;
+            };
+            let mut file_name = String::new();
+            let mut is_video = false;
+            let mut is_voice = false;
+            for attr in &doc.attributes {
+                match attr {
+                    tl::enums::DocumentAttribute::Filename(f) => file_name = f.file_name.clone(),
+                    tl::enums::DocumentAttribute::Video(_) => is_video = true,
+                    tl::enums::DocumentAttribute::Audio(a) if a.voice => is_voice = true,
+                    _ => {}
+                }
+            }
+            if file_name.is_empty() {
+                let ext = doc
+                    .mime_type
+                    .split('/')
+                    .nth(1)
+                    .unwrap_or("bin")
+                    .split(';')
+                    .next()
+                    .unwrap_or("bin");
+                file_name = format!("cilik_{}.{ext}", doc.id);
+            }
+
+            // Pick best available thumbnail on document if present
+            let thumb_loc = doc.thumbs.as_ref().and_then(|thumbs| {
+                thumbs.iter().find_map(|sz| match sz {
+                    tl::enums::PhotoSize::Size(s) => Some((
+                        tl::enums::InputFileLocation::InputDocumentFileLocation(
+                            tl::types::InputDocumentFileLocation {
+                                id: doc.id,
+                                access_hash: doc.access_hash,
+                                file_reference: doc.file_reference.clone(),
+                                thumb_size: s.r#type.clone(),
+                            },
+                        ),
+                        doc.dc_id,
+                    )),
+                    _ => None,
+                })
+            });
+
+            Some(ExtractedMedia::Document {
+                location: tl::enums::InputFileLocation::InputDocumentFileLocation(
+                    tl::types::InputDocumentFileLocation {
+                        id: doc.id,
+                        access_hash: doc.access_hash,
+                        file_reference: doc.file_reference.clone(),
+                        thumb_size: String::new(),
+                    },
+                ),
+                dc_id: doc.dc_id,
+                size: doc.size.max(0) as u64,
+                mime_type: doc.mime_type.clone(),
+                file_name,
+                attributes: doc.attributes.clone(),
+                is_video,
+                is_voice,
+                spoiler: md.spoiler,
+                thumb_loc,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Resolve a `PeerRef` for a private channel ID (`t.me/c/<channel_id>/...`) by scanning dialogs.
+pub async fn resolve_private_channel_peer(client: &Client, channel_id: i64) -> Result<PeerRef> {
+    let target = PeerId::channel(channel_id)
+        .ok_or_else(|| anyhow!("Channel ID tidak valid: {channel_id}"))?;
+    let mut dialogs = client.iter_dialogs();
+    while let Some(dialog) = dialogs.next().await? {
+        if dialog.peer().id() == target {
+            if let Ok(Some(pref)) = dialog.peer().to_ref().await {
+                return Ok(pref);
+            }
+        }
+    }
+    Err(anyhow!(
+        "Channel/Grup privat `-100{channel_id}` tidak ditemukan di daftar chat akun ini. Pastikan akun sudah bergabung."
+    ))
+}
+
+/// Resolve a `TelegramLink` into `(PeerRef, Message)` (or Story media).
+pub async fn fetch_message_from_link(
+    client: &Client,
+    link: &TelegramLink,
+) -> Result<(PeerRef, Message)> {
+    match link {
+        TelegramLink::PublicMessage {
+            username,
+            message_id,
+            ..
+        } => {
+            let peer = client
+                .resolve_username(username)
+                .await?
+                .ok_or_else(|| anyhow!("Username `@{username}` tidak ditemukan."))?;
+            let pref = peer
+                .to_ref()
+                .await
+                .map_err(|e| anyhow!("{e}"))?
+                .ok_or_else(|| anyhow!("Tidak dapat mengambil PeerRef untuk `@{username}`."))?;
+            let msgs = client.get_messages_by_id(pref, &[*message_id]).await?;
+            let msg = msgs
+                .into_iter()
+                .flatten()
+                .next()
+                .ok_or_else(|| anyhow!("Pesan #{message_id} tidak ditemukan di `@{username}`."))?;
+            Ok((pref, msg))
+        }
+        TelegramLink::PrivateMessage {
+            channel_id,
+            message_id,
+            ..
+        } => {
+            let pref = resolve_private_channel_peer(client, *channel_id).await?;
+            let msgs = client.get_messages_by_id(pref, &[*message_id]).await?;
+            let msg = msgs
+                .into_iter()
+                .flatten()
+                .next()
+                .ok_or_else(|| anyhow!("Pesan #{message_id} tidak ditemukan di `-100{channel_id}`."))?;
+            Ok((pref, msg))
+        }
+        TelegramLink::Story { .. } => {
+            Err(anyhow!("Gunakan `execute_copy_story` untuk link Story."))
+        }
+    }
+}
+
+/// End-to-end single-message copy (`.copy`, `.copyme`, `.send`, `.sendme`):
+/// 1) Fast-path `messages.ForwardMessages(drop_author=true)` when unrestricted & no custom thumb
+/// 2) Fallback to zero-disk Pipelined Streaming (`CopyEngine::stream_reupload_file`) for restricted
+///    channels, self-destruct/timer media, or custom video thumbnails!
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_copy_message(
+    engine: &CopyEngine,
+    client: &Client,
+    source_peer: PeerRef,
+    source_msg: &Message,
+    dest_peer: PeerRef,
+    reply_to_id: Option<i32>,
+    status_msg: Option<&Message>,
+    custom_thumb_msg: Option<&Message>,
+    task_id: &str,
+) -> Result<()> {
+    let is_restricted = matches!(
+        &source_msg.raw,
+        tl::enums::Message::Message(m) if m.noforwards || m.ttl_period.is_some()
+    );
+
+    // 1. Fast Path: unrestricted message without custom thumbnail -> instant server-side copy!
+    if !is_restricted && custom_thumb_msg.is_none() {
+        let random_id: i64 = rand::rng().random();
+        let fwd_req = tl::functions::messages::ForwardMessages {
+            silent: false,
+            background: false,
+            with_my_score: false,
+            drop_author: true,
+            drop_media_captions: false,
+            noforwards: false,
+            allow_paid_floodskip: false,
+            from_ephemeral: false,
+            from_peer: source_peer.into(),
+            id: vec![source_msg.id()],
+            random_id: vec![random_id],
+            to_peer: dest_peer.into(),
+            top_msg_id: None,
+            reply_to: reply_to_id.map(build_input_reply_to),
+            schedule_date: None,
+            schedule_repeat_period: None,
+            send_as: None,
+            quick_reply_shortcut: None,
+            effect: None,
+            video_timestamp: None,
+            allow_paid_stars: None,
+            suggested_post: None,
+        };
+        match client.invoke(&fwd_req).await {
+            Ok(_) => {
+                debug!(task_id, "Fast-path copy (drop_author) succeeded");
+                return Ok(());
+            }
+            Err(e) => {
+                debug!(task_id, error = %e, "Fast-path rejected (likely restricted chat), falling back to pipelined stream");
+            }
+        }
+    }
+
+    // 2. Restricted / Custom-Thumb Path
+    let caption = source_msg.text().to_string();
+    let entities = source_msg.fmt_entities().cloned().unwrap_or_default();
+
+    let Some(extracted) = extract_media_from_raw(&source_msg.raw) else {
+        // Pure text message copy
+        let mut im = InputMessage::new().text(caption);
+        if !entities.is_empty() {
+            im = im.fmt_entities(entities);
+        }
+        if let Some(rid) = reply_to_id {
+            im = im.reply_to(Some(rid));
+        }
+        client.send_message(dest_peer, im).await?;
+        return Ok(());
+    };
+
+    let input_media = build_reuploaded_media(
+        engine,
+        client,
+        extracted,
+        custom_thumb_msg,
+        status_msg,
+        task_id,
+    )
+    .await?;
+
+    let random_id: i64 = rand::rng().random();
+    let send_req = tl::functions::messages::SendMedia {
+        silent: false,
+        background: false,
+        clear_draft: false,
+        noforwards: false,
+        update_stickersets_order: false,
+        invert_media: false,
+        allow_paid_floodskip: false,
+        peer: dest_peer.into(),
+        reply_to: reply_to_id.map(build_input_reply_to),
+        media: input_media,
+        message: caption,
+        random_id,
+        reply_markup: None,
+        entities: if entities.is_empty() { None } else { Some(entities) },
+        schedule_date: None,
+        schedule_repeat_period: None,
+        send_as: None,
+        quick_reply_shortcut: None,
+        effect: None,
+        allow_paid_stars: None,
+        suggested_post: None,
+    };
+
+    client
+        .invoke(&send_req)
+        .await
+        .context("messages.SendMedia gagal setelah pipelined upload")?;
+    info!(task_id, "Pipelined restricted copy completed successfully");
+    Ok(())
+}
+
+/// End-to-end media-group copy (`.mcopy` for Smallpro):
+/// Collects all items sharing `grouped_id`, streams each via `CopyEngine`, and sends as 1 album.
+pub async fn execute_copy_media_group(
+    engine: &CopyEngine,
+    client: &Client,
+    source_peer: PeerRef,
+    anchor_msg: &Message,
+    dest_peer: PeerRef,
+    reply_to_id: Option<i32>,
+    status_msg: Option<&Message>,
+    task_id: &str,
+) -> Result<()> {
+    let Some(gid) = anchor_msg.grouped_id() else {
+        return execute_copy_message(
+            engine,
+            client,
+            source_peer,
+            anchor_msg,
+            dest_peer,
+            reply_to_id,
+            status_msg,
+            None,
+            task_id,
+        )
+        .await;
+    };
+
+    let center = anchor_msg.id();
+    let ids: Vec<i32> = ((center - 9).max(1)..=(center + 9)).collect();
+    let fetched = client.get_messages_by_id(source_peer, &ids).await?;
+    let mut group_msgs: Vec<Message> = fetched
+        .into_iter()
+        .flatten()
+        .filter(|m| m.grouped_id() == Some(gid))
+        .collect();
+    group_msgs.sort_by_key(|m| m.id());
+
+    if group_msgs.len() <= 1 {
+        return execute_copy_message(
+            engine,
+            client,
+            source_peer,
+            anchor_msg,
+            dest_peer,
+            reply_to_id,
+            status_msg,
+            None,
+            task_id,
+        )
+        .await;
+    }
+
+    let mut multi_media = Vec::with_capacity(group_msgs.len());
+    for (idx, item) in group_msgs.iter().enumerate() {
+        let Some(extracted) = extract_media_from_raw(&item.raw) else {
+            continue;
+        };
+        let sub_task = format!("{task_id}-{}", idx + 1);
+        let uploaded_media =
+            build_reuploaded_media(engine, client, extracted, None, status_msg, &sub_task).await?;
+
+        // Convert uploaded media into reusable server InputMedia via messages.uploadMedia
+        let server_media = client
+            .invoke(&tl::functions::messages::UploadMedia {
+                business_connection_id: None,
+                peer: dest_peer.into(),
+                media: uploaded_media,
+            })
+            .await
+            .context("messages.UploadMedia gagal untuk item album")?;
+
+        let reusable_input = match server_media {
+            tl::enums::MessageMedia::Photo(mp) => {
+                if let Some(tl::enums::Photo::Photo(p)) = mp.photo {
+                    tl::enums::InputMedia::Photo(tl::types::InputMediaPhoto {
+                        spoiler: mp.spoiler,
+                        live_photo: false,
+                        id: tl::enums::InputPhoto::Photo(tl::types::InputPhoto {
+                            id: p.id,
+                            access_hash: p.access_hash,
+                            file_reference: p.file_reference,
+                        }),
+                        ttl_seconds: None,
+                        video: None,
+                    })
+                } else {
+                    continue;
+                }
+            }
+            tl::enums::MessageMedia::Document(md) => {
+                if let Some(tl::enums::Document::Document(d)) = md.document {
+                    tl::enums::InputMedia::Document(tl::types::InputMediaDocument {
+                        spoiler: md.spoiler,
+                        id: tl::enums::InputDocument::Document(tl::types::InputDocument {
+                            id: d.id,
+                            access_hash: d.access_hash,
+                            file_reference: d.file_reference,
+                        }),
+                        video_cover: None,
+                        video_timestamp: None,
+                        ttl_seconds: None,
+                        query: None,
+                    })
+                } else {
+                    continue;
+                }
+            }
+            _ => continue,
+        };
+
+        let ents = item.fmt_entities().cloned().unwrap_or_default();
+        let item_rand_id: i64 = rand::rng().random();
+        multi_media.push(tl::enums::InputSingleMedia::Media(
+            tl::types::InputSingleMedia {
+                media: reusable_input,
+                random_id: item_rand_id,
+                message: item.text().to_string(),
+                entities: if ents.is_empty() { None } else { Some(ents) },
+            },
+        ));
+    }
+
+    if multi_media.is_empty() {
+        return Err(anyhow!("Tidak ada media valid di dalam media group ini."));
+    }
+
+    client
+        .invoke(&tl::functions::messages::SendMultiMedia {
+            silent: false,
+            background: false,
+            clear_draft: false,
+            noforwards: false,
+            update_stickersets_order: false,
+            invert_media: false,
+            allow_paid_floodskip: false,
+            peer: dest_peer.into(),
+            reply_to: reply_to_id.map(build_input_reply_to),
+            multi_media,
+            schedule_date: None,
+            send_as: None,
+            quick_reply_shortcut: None,
+            effect: None,
+            allow_paid_stars: None,
+        })
+        .await
+        .context("messages.SendMultiMedia gagal")?;
+
+    Ok(())
+}
+
+/// End-to-end Telegram Story copy (`.scopy` for Smallpro).
+pub async fn execute_copy_story(
+    engine: &CopyEngine,
+    client: &Client,
+    username: &str,
+    story_id: i32,
+    dest_peer: PeerRef,
+    reply_to_id: Option<i32>,
+    status_msg: Option<&Message>,
+    task_id: &str,
+) -> Result<()> {
+    let peer = client
+        .resolve_username(username)
+        .await?
+        .ok_or_else(|| anyhow!("Username `@{username}` tidak ditemukan."))?;
+    let pref = peer
+        .to_ref()
+        .await
+        .map_err(|e| anyhow!("{e}"))?
+        .ok_or_else(|| anyhow!("Tidak dapat memperoleh PeerRef untuk `@{username}`."))?;
+
+    let tl::enums::stories::Stories::Stories(resp) = client
+        .invoke(&tl::functions::stories::GetStoriesById {
+            peer: pref.into(),
+            id: vec![story_id],
+        })
+        .await
+        .context("stories.GetStoriesById gagal")?;
+
+    let story = resp
+        .stories
+        .into_iter()
+        .find_map(|s| match s {
+            tl::enums::StoryItem::Item(item) => Some(item),
+            _ => None,
+        })
+        .ok_or_else(|| anyhow!("Story #{story_id} tidak ditemukan atau sudah kedaluwarsa."))?;
+
+    let extracted = extract_from_message_media(&story.media)
+        .ok_or_else(|| anyhow!("Story tidak berisi media yang dapat disalin."))?;
+    let input_media =
+        build_reuploaded_media(engine, client, extracted, None, status_msg, task_id).await?;
+
+    let caption = story.caption.unwrap_or_default();
+    let entities = story.entities;
+    let random_id: i64 = rand::rng().random();
+
+    client
+        .invoke(&tl::functions::messages::SendMedia {
+            silent: false,
+            background: false,
+            clear_draft: false,
+            noforwards: false,
+            update_stickersets_order: false,
+            invert_media: false,
+            allow_paid_floodskip: false,
+            peer: dest_peer.into(),
+            reply_to: reply_to_id.map(build_input_reply_to),
+            media: input_media,
+            message: caption,
+            random_id,
+            reply_markup: None,
+            entities,
+            schedule_date: None,
+            schedule_repeat_period: None,
+            send_as: None,
+            quick_reply_shortcut: None,
+            effect: None,
+            allow_paid_stars: None,
+            suggested_post: None,
+        })
+        .await
+        .context("Gagal mengirim hasil copy Story")?;
+
+    Ok(())
+}
+
+async fn build_reuploaded_media(
+    engine: &CopyEngine,
+    client: &Client,
+    extracted: ExtractedMedia,
+    custom_thumb_msg: Option<&Message>,
+    status_msg: Option<&Message>,
+    task_id: &str,
+) -> Result<tl::enums::InputMedia> {
+    let status_clone = status_msg.cloned();
+    let tid = task_id.to_string();
+    let on_progress = move |prog: TransferProgress| {
+        if let Some(m) = status_clone.clone() {
+            let html = prog.format_html("Streaming Copy (Download + Upload)...", &tid);
+            // Non-blocking progress edit: NEVER stalls chunk stream even if Telegram rate-limits edits!
+            tokio::spawn(async move {
+                let _ = m.edit(InputMessage::new().html(html)).await;
+            });
+        }
+    };
+
+    match extracted {
+        ExtractedMedia::Photo {
+            location,
+            dc_id,
+            size,
+            spoiler,
+        } => {
+            let input_file = engine
+                .stream_reupload_file(
+                    client,
+                    task_id,
+                    location,
+                    dc_id,
+                    size,
+                    "photo.jpg".to_string(),
+                    on_progress,
+                )
+                .await?;
+            Ok(tl::enums::InputMedia::UploadedPhoto(
+                tl::types::InputMediaUploadedPhoto {
+                    spoiler,
+                    live_photo: false,
+                    file: input_file,
+                    stickers: None,
+                    ttl_seconds: None,
+                    video: None,
+                },
+            ))
+        }
+        ExtractedMedia::Document {
+            location,
+            dc_id,
+            size,
+            mime_type,
+            file_name,
+            attributes,
+            is_video,
+            is_voice,
+            spoiler,
+            thumb_loc,
+        } => {
+            let input_file = engine
+                .stream_reupload_file(
+                    client,
+                    task_id,
+                    location,
+                    dc_id,
+                    size,
+                    file_name,
+                    on_progress,
+                )
+                .await?;
+
+            // Optional custom thumbnail (replied photo) OR preserve source video thumbnail
+            let thumb_input = if let Some(thumb_msg) = custom_thumb_msg {
+                if let Some(ExtractedMedia::Photo {
+                    location: tloc,
+                    dc_id: tdc,
+                    size: tsz,
+                    ..
+                }) = extract_media_from_raw(&thumb_msg.raw)
+                {
+                    engine
+                        .stream_reupload_file(
+                            client,
+                            &format!("{task_id}-thumb"),
+                            tloc,
+                            tdc,
+                            tsz,
+                            "thumb.jpg".to_string(),
+                            |_| {},
+                        )
+                        .await
+                        .ok()
+                } else {
+                    None
+                }
+            } else if let Some((tloc, tdc)) = thumb_loc {
+                engine
+                    .stream_reupload_file(
+                        client,
+                        &format!("{task_id}-thumb"),
+                        tloc,
+                        tdc,
+                        0,
+                        "thumb.jpg".to_string(),
+                        |_| {},
+                    )
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+
+            Ok(tl::enums::InputMedia::UploadedDocument(
+                tl::types::InputMediaUploadedDocument {
+                    nosound_video: false,
+                    force_file: false,
+                    spoiler,
+                    file: input_file,
+                    thumb: thumb_input,
+                    mime_type,
+                    attributes,
+                    stickers: None,
+                    video_cover: None,
+                    video_timestamp: None,
+                    ttl_seconds: None,
+                },
+            ))
+            .map(|m| {
+                let _ = (is_video, is_voice);
+                m
+            })
+        }
+    }
+}
+
+fn build_input_reply_to(reply_to_msg_id: i32) -> tl::enums::InputReplyTo {
+    tl::enums::InputReplyTo::Message(tl::types::InputReplyToMessage {
+        reply_to_msg_id,
+        top_msg_id: None,
+        reply_to_peer_id: None,
+        quote_text: None,
+        quote_entities: None,
+        quote_offset: None,
+        monoforum_peer_id: None,
+        todo_item_id: None,
+        poll_option: None,
+        quote_rich: None,
+    })
+}
