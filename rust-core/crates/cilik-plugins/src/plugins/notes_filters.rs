@@ -605,13 +605,23 @@ pub async fn cmd_delete_filter(ctx: &CommandContext<'_>) {
         .await;
 }
 
-/// Passive incoming message filter matcher (O(1) RAM lookup — zero MongoDB hits; supports rich media & buttons!).
+/// Passive incoming PM-only filter matcher (O(1) RAM lookup — zero MongoDB hits; supports rich media & buttons!).
+/// Strictly ignores ALL groups/channels and ALL bots (fail-closed if sender cannot be verified as a human user).
 pub async fn handle_incoming_filters(
     mgr: &ClientManager,
     client: &grammers_client::Client,
     owner_uid: i64,
     msg: &Message,
 ) {
+    // Strictly PM (private chat) ONLY — never trigger in groups, supergroups, or channels!
+    if msg.peer_id().kind() != PeerKind::User {
+        return;
+    }
+    // Never trigger on inline bot messages (sent via @bot)
+    if msg.via_bot_id().is_some() {
+        return;
+    }
+
     let text = msg.text().trim();
     if text.is_empty() {
         return;
@@ -621,13 +631,11 @@ pub async fn handle_incoming_filters(
         return;
     };
 
-    // Never trigger filters on messages sent by bots (in both PM and groups!)
-    let is_private = msg.peer_id().kind() == PeerKind::User;
+    // Never trigger filters on messages sent by ANY bot, Telegram service (777000), or self
     let raw_sender_uid = msg
         .sender_id()
         .map(|p| p.bare_id_unchecked())
-        .or_else(|| if is_private { Some(msg.peer_id().bare_id_unchecked()) } else { None })
-        .unwrap_or(0);
+        .unwrap_or_else(|| msg.peer_id().bare_id_unchecked());
     let own_bot_uid = mgr
         .config()
         .bot_token
@@ -635,56 +643,64 @@ pub async fn handle_incoming_filters(
         .next()
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
-    if raw_sender_uid == 777000
+    if raw_sender_uid <= 0
+        || raw_sender_uid == owner_uid
+        || raw_sender_uid == 777000
         || (own_bot_uid > 0 && raw_sender_uid == own_bot_uid)
-        || (raw_sender_uid > 0 && mgr.is_known_bot(raw_sender_uid))
+        || mgr.is_known_bot(raw_sender_uid)
     {
         return;
     }
 
     let known_user = match msg.sender() {
         Some(Peer::User(u)) => Some(u),
-        _ if is_private => match msg.peer() {
+        _ => match msg.peer() {
             Some(Peer::User(u)) => Some(u),
             _ => None,
         },
-        _ => None,
     };
-    if let Some(u) = known_user {
+
+    let (sender_id, sender_name, sender_uname) = if let Some(u) = known_user {
         if u.is_bot() || u.support() {
             mgr.mark_known_bot(u.id().bare_id_unchecked());
             return;
         }
-    } else if is_private {
-        // Handle `UpdateShortMessage` in PM where Telegram omits the User object
-        if let Ok(Some(peer_ref)) = msg.peer_ref().await {
-            if let Ok(users) = client
-                .invoke(&tl::functions::users::GetUsers {
-                    id: vec![peer_ref.into()],
-                })
-                .await
-            {
-                if let Some(tl::enums::User::User(u)) = users.into_iter().next() {
-                    if u.bot || u.support {
-                        mgr.mark_known_bot(raw_sender_uid);
-                        return;
-                    }
-                }
-            }
-        }
-    }
-
-    let (sender_id, sender_name, sender_uname) = match known_user {
-        Some(u) => (
+        (
             u.id().bare_id_unchecked(),
             u.full_name().replace('|', " "),
             u.username().unwrap_or("-").replace('|', ""),
-        ),
-        None => (
-            if raw_sender_uid > 0 { raw_sender_uid } else { owner_uid },
-            "User".to_string(),
-            "-".to_string(),
-        ),
+        )
+    } else {
+        // Handle `UpdateShortMessage` in PM where Telegram omits the User object.
+        // Fail-closed: if we cannot verify via `users.getUsers` that sender is a human user (not a bot), DO NOT trigger!
+        let Ok(Some(peer_ref)) = msg.peer_ref().await else {
+            return;
+        };
+        let Ok(users) = client
+            .invoke(&tl::functions::users::GetUsers {
+                id: vec![peer_ref.into()],
+            })
+            .await
+        else {
+            return;
+        };
+        let Some(tl::enums::User::User(u)) = users.into_iter().next() else {
+            return;
+        };
+        if u.bot || u.support {
+            mgr.mark_known_bot(raw_sender_uid);
+            return;
+        }
+        let full = match (u.first_name.as_deref(), u.last_name.as_deref()) {
+            (Some(f), Some(l)) if !l.is_empty() => format!("{f} {l}"),
+            (Some(f), _) if !f.is_empty() => f.to_string(),
+            _ => "User".to_string(),
+        };
+        (
+            u.id,
+            full.replace('|', " "),
+            u.username.unwrap_or_else(|| "-".to_string()).replace('|', ""),
+        )
     };
 
     if entry.has_buttons() || entry.has_media() {

@@ -529,7 +529,7 @@ pub async fn handle_incoming_pm_welcome(
     owner_uid: i64,
     msg: &Message,
 ) {
-    if msg.peer_id().kind() != PeerKind::User {
+    if msg.peer_id().kind() != PeerKind::User || msg.via_bot_id().is_some() {
         return;
     }
     if !mgr.hot_cache().is_pm_welcome_enabled(owner_uid) {
@@ -543,14 +543,54 @@ pub async fn handle_incoming_pm_welcome(
         .next()
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
-    if sender_uid == owner_uid || sender_uid == 777_000 || sender_uid == own_bot_uid {
+    if sender_uid <= 0
+        || sender_uid == owner_uid
+        || sender_uid == 777_000
+        || (own_bot_uid > 0 && sender_uid == own_bot_uid)
+        || mgr.is_known_bot(sender_uid)
+    {
         return;
     }
-    if let Some(Peer::User(u)) = msg.sender() {
-        if u.is_bot() {
+    let known_user = match msg.sender() {
+        Some(Peer::User(u)) => Some(u),
+        _ => match msg.peer() {
+            Some(Peer::User(u)) => Some(u),
+            _ => None,
+        },
+    };
+    let (resolved_fname, resolved_uname) = if let Some(u) = known_user {
+        if u.is_bot() || u.support() {
+            mgr.mark_known_bot(sender_uid);
             return;
         }
-    }
+        (u.full_name(), u.username().map(String::from))
+    } else {
+        // Fail-closed against ALL bots on UpdateShortMessage
+        let Ok(Some(peer_ref)) = msg.peer_ref().await else {
+            return;
+        };
+        let Ok(users) = client
+            .invoke(&tl::functions::users::GetUsers {
+                id: vec![peer_ref.into()],
+            })
+            .await
+        else {
+            return;
+        };
+        let Some(tl::enums::User::User(u)) = users.into_iter().next() else {
+            return;
+        };
+        if u.bot || u.support {
+            mgr.mark_known_bot(sender_uid);
+            return;
+        }
+        let full = match (u.first_name.as_deref(), u.last_name.as_deref()) {
+            (Some(f), Some(l)) if !l.is_empty() => format!("{f} {l}"),
+            (Some(f), _) if !f.is_empty() => f.to_string(),
+            _ => "User".to_string(),
+        };
+        (full, u.username)
+    };
     if mgr
         .db()
         .has_received_pm_welcome_today(owner_uid, sender_uid)
@@ -567,11 +607,12 @@ pub async fn handle_incoming_pm_welcome(
 
     match content {
         cilik_db::PmWelcomeContent::Text(tpl) => {
-            let (fname, uname) = match msg.sender() {
-                Some(Peer::User(u)) => (u.full_name(), u.username().map(String::from)),
-                _ => ("User".to_string(), None),
-            };
-            let rendered = format_pm_welcome_text(&tpl, &fname, uname.as_deref(), sender_uid);
+            let rendered = format_pm_welcome_text(
+                &tpl,
+                &resolved_fname,
+                resolved_uname.as_deref(),
+                sender_uid,
+            );
             let sent = msg.reply(InputMessage::new().html(&rendered)).await;
             if sent.is_err() {
                 let _ = msg.reply(InputMessage::new().text(&rendered)).await;
