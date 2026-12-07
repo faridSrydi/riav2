@@ -97,6 +97,7 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/suggestions/delete", post(api_delete_suggestion))
         .route("/api/suggestions/reply", post(api_reply_suggestion))
         .route("/api/broadcast", post(api_broadcast))
+        .route("/api/broadcast/status/{job_id}", get(api_broadcast_status))
         // Authenticated Live Logs WebSocket (fixes v1 public leak!)
         .route("/ws/logs", get(ws_logs))
         // Hardened Telegram Mini App API (HMAC-SHA256 initData verified!)
@@ -933,6 +934,7 @@ async fn api_reply_suggestion(
 struct BroadcastForm {
     #[serde(rename = "type")]
     btype: String,
+    #[serde(alias = "message")]
     text: String,
 }
 
@@ -942,24 +944,48 @@ async fn api_broadcast(
     Form(form): Form<BroadcastForm>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_admin(&st, &headers)?;
+    let trimmed = form.text.trim();
+    if trimmed.is_empty() {
+        return Ok(Json(json!({
+            "success": false,
+            "message": "Isi pesan broadcast tidak boleh kosong."
+        })));
+    }
     match form.btype.as_str() {
-        "bot" => {
-            let bot = st.bot.clone();
-            let text = form.text;
-            tokio::spawn(async move {
-                bot.broadcast_to_users(&text).await;
-            });
-            Ok(Json(json!({ "success": true, "message": "Broadcast Bot sedang dikirim di background." })))
+        "bot" | "users" | "all_bot_users" | "all" | "worker" | "groups" => {
+            let progress = st
+                .bot
+                .start_broadcast_job(&form.btype, trimmed.to_string())
+                .await;
+            Ok(Json(json!({
+                "success": true,
+                "job_id": progress.job_id,
+                "progress": progress,
+                "message": format!("Broadcast dimulai ({} target).", progress.total)
+            })))
         }
-        "worker" => {
-            let mgr = st.clients.clone();
-            let text = form.text;
-            tokio::spawn(async move {
-                mgr.broadcast_all_clients(text).await;
-            });
-            Ok(Json(json!({ "success": true, "message": "Broadcast Worker (Gcast) sedang berjalan." })))
-        }
-        _ => Ok(Json(json!({ "success": false, "message": "Tipe broadcast tidak didukung." }))),
+        _ => Ok(Json(json!({
+            "success": false,
+            "message": "Tipe broadcast tidak didukung."
+        }))),
+    }
+}
+
+async fn api_broadcast_status(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    axum::extract::Path(job_id): axum::extract::Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_admin(&st, &headers)?;
+    match st.bot.get_broadcast_job(&job_id) {
+        Some(progress) => Ok(Json(json!({
+            "success": true,
+            "progress": progress
+        }))),
+        None => Ok(Json(json!({
+            "success": false,
+            "message": "Job broadcast tidak ditemukan."
+        }))),
     }
 }
 

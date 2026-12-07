@@ -829,16 +829,28 @@ impl ClientManager {
 
     /// Real Admin Dashboard Gcast across all online userbots!
     pub async fn broadcast_all_clients(&self, text: String) {
+        self.broadcast_all_clients_tracked(text, Arc::new(|_, _| {})).await;
+    }
+
+    /// Run Gcast across all online userbots while invoking `on_client_done(done_groups, failed_groups)`
+    /// as each client finishes, returning total online clients dispatched.
+    pub async fn broadcast_all_clients_tracked(
+        &self,
+        text: String,
+        on_client_done: Arc<dyn Fn(usize, usize) + Send + Sync>,
+    ) -> usize {
         let active: Vec<(i64, Client, CancellationToken)> = self
             .clients
             .iter()
             .map(|e| (e.user_id, e.client.clone(), e.cancel.clone()))
             .collect();
+        let total = active.len();
 
         for (uid, client, cancel) in active {
             let db = self.db.clone();
             let global_bl = self.config.blacklist_chat.clone();
             let txt = text.clone();
+            let cb = Arc::clone(&on_client_done);
             tokio::spawn(async move {
                 let user_bl: HashSet<i64> = db
                     .get_gcast_blacklist(uid)
@@ -850,8 +862,10 @@ impl ClientManager {
                     gcast::run_gcast_for_client(&client, &txt, None, &global_bl, &user_bl, &cancel)
                         .await;
                 info!(user_id = uid, done, failed, "Dashboard worker broadcast finished");
+                cb(done, failed);
             });
         }
+        total
     }
 
     pub async fn shutdown_all(&self) {

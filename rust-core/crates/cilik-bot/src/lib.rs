@@ -14,6 +14,7 @@ use cilik_db::AppDatabase;
 use cilik_plugins::manager::is_subscription_expired;
 use cilik_plugins::ClientManager;
 use dashmap::DashMap;
+use serde::Serialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -21,6 +22,23 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
+
+/// Real-time progress snapshot for Web Dashboard broadcast jobs (polled by the live spinner modal).
+#[derive(Debug, Clone, Serialize)]
+pub struct BroadcastProgress {
+    pub job_id: String,
+    pub mode: String,
+    pub target_label: String,
+    pub status: String, // "running" | "done" | "failed"
+    pub total: usize,
+    pub processed: usize,
+    pub success: usize,
+    pub failed: usize,
+    pub percent: u8,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub error: Option<String>,
+}
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SuitState {
@@ -61,6 +79,7 @@ pub struct BotManager {
     pub(crate) manual_login_states: Arc<DashMap<i64, (manual_login::ManualLoginState, Instant)>>,
     /// Maps `(owner_uid, bare_chat_id) -> (orig_command_msg_id, ts)` so `Close` deletes original `.help`/`.alive` even after page switches!
     pub(crate) last_inline_orig_msg: Arc<DashMap<(i64, i64), (i32, Instant)>>,
+    pub(crate) broadcast_jobs: Arc<DashMap<String, BroadcastProgress>>,
 }
 
 impl BotManager {
@@ -89,6 +108,7 @@ impl BotManager {
             note_editor_states: Arc::new(DashMap::new()),
             manual_login_states: Arc::new(DashMap::new()),
             last_inline_orig_msg: Arc::new(DashMap::new()),
+            broadcast_jobs: Arc::new(DashMap::new()),
         })
     }
 
@@ -132,23 +152,238 @@ impl BotManager {
         anyhow::bail!("Bot API sendMessage exhausted retries")
     }
 
-    /// Broadcast an announcement from the Web Dashboard to all registered userbot owners.
-    pub async fn broadcast_to_users(&self, html: &str) -> usize {
+    /// Broadcast an announcement to all registered userbot owners, returning `(success, failed)`.
+    pub async fn broadcast_to_users_detailed(&self, raw_text: &str) -> (usize, usize) {
+        let html = cilik_plugins::plugins::markdown_to_telegram_html(raw_text);
         let bots = match self.db.get_userbots().await {
             Ok(b) => b,
             Err(e) => {
                 error!("Failed fetching userbots for bot broadcast: {e}");
-                return 0;
+                return (0, 0);
             }
         };
-        let mut sent = 0;
+        let mut success = 0usize;
+        let mut failed = 0usize;
         for bot in bots {
-            if self.send_html(bot.user_id, html).await.is_ok() {
-                sent += 1;
+            if self.send_html(bot.user_id, &html).await.is_ok() {
+                success += 1;
+            } else {
+                failed += 1;
             }
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            tokio::time::sleep(Duration::from_millis(45)).await;
         }
-        sent
+        (success, failed)
+    }
+
+    pub async fn broadcast_to_users(&self, html: &str) -> usize {
+        self.broadcast_to_users_detailed(html).await.0
+    }
+
+    pub fn get_broadcast_job(&self, job_id: &str) -> Option<BroadcastProgress> {
+        self.broadcast_jobs.get(job_id).map(|v| v.clone())
+    }
+
+    /// Start a tracked background broadcast job and immediately return its initial progress snapshot.
+    /// Supported modes:
+    /// - `"users"` / `"bot"`          -> All registered userbot owners (`client.ubotdb`)
+    /// - `"all_bot_users"`            -> All users who started the bot (`bot.broadcast` ∪ `client.ubotdb`)
+    /// - `"groups"` / `"worker"`      -> All groups via online userbot Gcast workers
+    pub async fn start_broadcast_job(&self, mode: &str, raw_text: String) -> BroadcastProgress {
+        let job_id = format!(
+            "BC-{}-{:04x}",
+            Utc::now().timestamp_millis(),
+            rand::random::<u16>()
+        );
+        let now_wib = Utc::now()
+            .with_timezone(&Jakarta)
+            .format("%d-%m-%Y %H:%M:%S WIB")
+            .to_string();
+
+        if self.broadcast_jobs.len() > 20 {
+            let old_keys: Vec<String> = self
+                .broadcast_jobs
+                .iter()
+                .filter(|e| e.status != "running")
+                .map(|e| e.key().clone())
+                .take(10)
+                .collect();
+            for k in old_keys {
+                self.broadcast_jobs.remove(&k);
+            }
+        }
+
+        let norm_mode = match mode {
+            "bot" | "users" => "users",
+            "all_bot_users" | "all" => "all_bot_users",
+            "worker" | "groups" => "groups",
+            _ => "users",
+        };
+        let target_label = match norm_mode {
+            "users" => "Seluruh Userbot Aktif (via Bot PM)".to_string(),
+            "all_bot_users" => "Seluruh Pengguna Bot (/start + Userbot)".to_string(),
+            _ => "Seluruh Grup (via Gcast Worker)".to_string(),
+        };
+
+        let formatted_html = cilik_plugins::plugins::markdown_to_telegram_html(&raw_text);
+
+        if norm_mode == "groups" {
+            let online_count = self.clients.list_runtime_info().len();
+            let initial = BroadcastProgress {
+                job_id: job_id.clone(),
+                mode: norm_mode.to_string(),
+                target_label,
+                status: if online_count == 0 {
+                    "done".to_string()
+                } else {
+                    "running".to_string()
+                },
+                total: online_count,
+                processed: 0,
+                success: 0,
+                failed: 0,
+                percent: if online_count == 0 { 100 } else { 0 },
+                started_at: now_wib.clone(),
+                finished_at: if online_count == 0 {
+                    Some(now_wib)
+                } else {
+                    None
+                },
+                error: if online_count == 0 {
+                    Some("Tidak ada client userbot yang sedang online.".to_string())
+                } else {
+                    None
+                },
+            };
+            self.broadcast_jobs.insert(job_id.clone(), initial.clone());
+
+            if online_count > 0 {
+                let jobs_map = Arc::clone(&self.broadcast_jobs);
+                let jid = job_id.clone();
+                let clients = self.clients.clone();
+                tokio::spawn(async move {
+                    let cb_jobs = Arc::clone(&jobs_map);
+                    let cb_jid = jid.clone();
+                    let dispatched = clients
+                        .broadcast_all_clients_tracked(
+                            raw_text,
+                            Arc::new(move |done_groups, failed_groups| {
+                                if let Some(mut entry) = cb_jobs.get_mut(&cb_jid) {
+                                    entry.processed += 1;
+                                    entry.success += done_groups;
+                                    entry.failed += failed_groups;
+                                    if entry.total > 0 {
+                                        entry.percent = ((entry.processed * 100) / entry.total)
+                                            .min(100) as u8;
+                                    }
+                                    if entry.processed >= entry.total {
+                                        entry.status = "done".to_string();
+                                        entry.percent = 100;
+                                        entry.finished_at = Some(
+                                            Utc::now()
+                                                .with_timezone(&Jakarta)
+                                                .format("%d-%m-%Y %H:%M:%S WIB")
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                            }),
+                        )
+                        .await;
+                    if dispatched == 0 {
+                        if let Some(mut entry) = jobs_map.get_mut(&jid) {
+                            entry.status = "done".to_string();
+                            entry.percent = 100;
+                            entry.finished_at = Some(
+                                Utc::now()
+                                    .with_timezone(&Jakarta)
+                                    .format("%d-%m-%Y %H:%M:%S WIB")
+                                    .to_string(),
+                            );
+                        }
+                    }
+                });
+            }
+            return initial;
+        }
+
+        let mut target_set: HashSet<i64> = HashSet::new();
+        if let Ok(bots) = self.db.get_userbots().await {
+            for b in bots {
+                if b.user_id > 0 {
+                    target_set.insert(b.user_id);
+                }
+            }
+        }
+        if norm_mode == "all_bot_users" {
+            if let Ok(served) = self.db.get_served_users().await {
+                for uid in served {
+                    if uid > 0 {
+                        target_set.insert(uid);
+                    }
+                }
+            }
+        }
+        let targets: Vec<i64> = target_set.into_iter().collect();
+        let total = targets.len();
+
+        let initial = BroadcastProgress {
+            job_id: job_id.clone(),
+            mode: norm_mode.to_string(),
+            target_label,
+            status: if total == 0 {
+                "done".to_string()
+            } else {
+                "running".to_string()
+            },
+            total,
+            processed: 0,
+            success: 0,
+            failed: 0,
+            percent: if total == 0 { 100 } else { 0 },
+            started_at: now_wib.clone(),
+            finished_at: if total == 0 { Some(now_wib) } else { None },
+            error: if total == 0 {
+                Some("Tidak ada target user ditemukan di database.".to_string())
+            } else {
+                None
+            },
+        };
+        self.broadcast_jobs.insert(job_id.clone(), initial.clone());
+
+        if total > 0 {
+            let bot_c = self.clone();
+            let jid = job_id.clone();
+            tokio::spawn(async move {
+                for uid in targets {
+                    let ok = bot_c.send_html(uid, &formatted_html).await.is_ok();
+                    if let Some(mut entry) = bot_c.broadcast_jobs.get_mut(&jid) {
+                        entry.processed += 1;
+                        if ok {
+                            entry.success += 1;
+                        } else {
+                            entry.failed += 1;
+                        }
+                        if entry.total > 0 {
+                            entry.percent =
+                                ((entry.processed * 100) / entry.total).min(100) as u8;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(45)).await;
+                }
+                if let Some(mut entry) = bot_c.broadcast_jobs.get_mut(&jid) {
+                    entry.status = "done".to_string();
+                    entry.percent = 100;
+                    entry.finished_at = Some(
+                        Utc::now()
+                            .with_timezone(&Jakarta)
+                            .format("%d-%m-%Y %H:%M:%S WIB")
+                            .to_string(),
+                    );
+                }
+            });
+        }
+
+        initial
     }
 
     /// Strictly authorized `/set <user_id> <days|now>` handler.

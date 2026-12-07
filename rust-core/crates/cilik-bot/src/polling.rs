@@ -194,6 +194,7 @@ impl BotManager {
 
         match cmd.as_str() {
             "start" if chat_type == "private" => {
+                let _ = self.db.add_served_user(user_id).await;
                 // Deep-link handlers: `/start control`, `/start setting_my_ubot`, `/start secret_<sender>_<recipient>`
                 if let Some(param) = parts.get(1) {
                     if *param == "control" {
@@ -1014,12 +1015,21 @@ impl BotManager {
                     let _ = self.send_html(chat_id, "Usage: <code>/broadcast pesan pengumuman</code>").await;
                     return;
                 }
-                let _ = self.send_html(chat_id, "📢 Mengirim broadcast ke seluruh pengguna...").await;
+                let _ = self.send_html(chat_id, "📢 Mengirim broadcast ke seluruh pengguna userbot...").await;
                 let bot_c = self.clone();
                 tokio::spawn(async move {
-                    let sent = bot_c.broadcast_to_users(&bc_text).await;
+                    let (ok_cnt, fail_cnt) = bot_c.broadcast_to_users_detailed(&bc_text).await;
+                    let total = ok_cnt + fail_cnt;
                     let _ = bot_c
-                        .send_html(chat_id, &format!("✅ Broadcast selesai terkirim ke <code>{sent}</code> user."))
+                        .send_html(
+                            chat_id,
+                            &format!(
+                                "✅ <b>Broadcast Selesai!</b>\n\n\
+                                 • <b>Total Target:</b> <code>{total}</code>\n\
+                                 • <b>Berhasil:</b> <code>{ok_cnt}</code>\n\
+                                 • <b>Gagal:</b> <code>{fail_cnt}</code>"
+                            ),
+                        )
                         .await;
                 });
             }

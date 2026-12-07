@@ -352,6 +352,36 @@ impl AppDatabase {
         Ok(found.and_then(|d| get_i64_flexible(&d, "seler_id")))
     }
 
+    // ==================== BOT SERVED USERS (`bot.broadcast`) ====================
+
+    pub async fn add_served_user(&self, user_id: i64) -> Result<()> {
+        if user_id <= 0 {
+            return Ok(());
+        }
+        let coll: Collection<Document> = self.db_bot().collection("broadcast");
+        coll.update_one(
+            doc! { "user_id": user_id },
+            doc! { "$setOnInsert": { "user_id": user_id } },
+        )
+        .upsert(true)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_served_users(&self) -> Result<Vec<i64>> {
+        let coll: Collection<Document> = self.db_bot().collection("broadcast");
+        let mut cursor = coll.find(doc! { "user_id": { "$gt": 0 } }).await?;
+        let mut out = Vec::new();
+        while let Some(d) = cursor.try_next().await? {
+            if let Some(uid) = get_i64_flexible(&d, "user_id") {
+                if uid > 0 {
+                    out.push(uid);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     // ==================== PREFIXES, VARS, SUDO, GCAST BLACKLIST (`ubot.*`) ====================
 
     pub async fn get_prefixes(&self, user_id: i64) -> Result<Vec<String>> {
