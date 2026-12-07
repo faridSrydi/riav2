@@ -106,7 +106,7 @@ pub async fn handle_incoming_logger(
 
     let is_private = msg.peer_id().kind() == PeerKind::User;
 
-    // 1. Group TagMention Logger (inline bot card first, HTML fallback)
+    // 1. Group TagMention Logger (inline bot card with `🔗 Message Link` button, HTML fallback)
     if logs_on && !is_private && msg.mentioned() {
         let dest = resolve_log_destination(mgr, client, owner_uid).await;
         let sender_name = match msg.sender() {
@@ -114,10 +114,24 @@ pub async fn handle_incoming_logger(
             _ => "Seseorang".to_string(),
         };
         let chat_id = peer_id_to_bot_api_id(msg.peer_id());
-        let snippet: String = msg.text().replace('\n', " ").chars().take(120).collect();
+        let msg_id = msg.id();
+        let (chat_uname, chat_title) = match msg.peer() {
+            Some(Peer::Channel(ch)) => (
+                ch.username().unwrap_or("-").to_string(),
+                ch.title().to_string(),
+            ),
+            Some(Peer::Group(g)) => (
+                "-".to_string(),
+                g.title().unwrap_or("Grup").to_string(),
+            ),
+            _ => ("-".to_string(), format!("Chat {chat_id}")),
+        };
+        let snippet: String = msg.text().replace('\n', " ").chars().take(100).collect();
         let inline_q = format!(
-            "logsreceive {chat_id}|{}|{}",
-            sender_name.replace('|', " "),
+            "logsreceive {chat_id}|{msg_id}|{}|{}|{}|{}",
+            chat_uname.replace('|', ""),
+            chat_title.replace('|', " ").chars().take(35).collect::<String>(),
+            sender_name.replace('|', " ").chars().take(35).collect::<String>(),
             snippet.replace('|', " ")
         );
         let sent_inline = crate::plugins::send_inline_to_peer(
@@ -130,12 +144,21 @@ pub async fn handle_incoming_logger(
         .await;
         if !sent_inline {
             let safe_sender = escape_html(&sender_name);
+            let safe_title = escape_html(&chat_title);
             let safe_msg = escape_html(msg.text());
+            let clean_cid = chat_id.to_string();
+            let bare_cid = clean_cid.strip_prefix("-100").unwrap_or_else(|| clean_cid.trim_start_matches('-'));
+            let msg_url = if chat_uname != "-" && !chat_uname.is_empty() {
+                format!("https://t.me/{chat_uname}/{msg_id}")
+            } else {
+                format!("https://t.me/c/{bare_cid}/{msg_id}")
+            };
             let body = format!(
-                "🔔 <b>Mention Baru di Grup</b>\n\
+                "🔔 <b>#TagMention</b>\n\
                  • <b>Pengirim:</b> {safe_sender}\n\
-                 • <b>Chat ID:</b> <code>{chat_id}</code>\n\
-                 • <b>Pesan:</b>\n{safe_msg}"
+                 • <b>Chat:</b> <b>{safe_title}</b>\n\
+                 • <b>Pesan:</b>\n<code>{safe_msg}</code>\n\n\
+                 <a href=\"{msg_url}\">🔗 Message Link</a>"
             );
             let _ = client.send_message(dest, InputMessage::new().html(body)).await;
         }

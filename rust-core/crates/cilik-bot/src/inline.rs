@@ -282,23 +282,37 @@ impl BotManager {
                 })),
             )]
         } else if let Some(rest) = query.strip_prefix("logsreceive ") {
-            let parts: Vec<&str> = rest.splitn(3, '|').collect();
-            let chat_id = escape_html(parts.first().copied().unwrap_or("0"));
-            let sender = escape_html(parts.get(1).copied().unwrap_or("User"));
-            let snippet = escape_html(parts.get(2).copied().unwrap_or(""));
+            let parts: Vec<&str> = rest.splitn(6, '|').collect();
+            let raw_chat_id = parts.first().copied().unwrap_or("0").trim();
+            let raw_msg_id = parts.get(1).copied().unwrap_or("1").trim();
+            let raw_uname = parts.get(2).copied().unwrap_or("-").trim();
+            let chat_title = escape_html(parts.get(3).copied().unwrap_or(raw_chat_id));
+            let sender = escape_html(parts.get(4).copied().unwrap_or("User"));
+            let snippet = escape_html(parts.get(5).copied().unwrap_or(""));
+
+            let bare_cid = raw_chat_id
+                .strip_prefix("-100")
+                .unwrap_or_else(|| raw_chat_id.trim_start_matches('-'));
+            let msg_url = if !raw_uname.is_empty() && raw_uname != "-" {
+                format!("https://t.me/{}/{raw_msg_id}", raw_uname.trim_start_matches('@'))
+            } else {
+                format!("https://t.me/c/{bare_cid}/{raw_msg_id}")
+            };
+
             vec![article_result(
                 "log_0",
                 "🔔 Mention Logger",
                 &sender,
                 &format!(
-                    "🔔 <b>Mention Baru di Grup</b>\n\
-                     • <b>Pengirim:</b> {sender}\n\
-                     • <b>Chat ID:</b> <code>{chat_id}</code>\n\
-                     • <b>Pesan:</b>\n{snippet}"
+                    "<blockquote><b>#TagMention</b></blockquote>\n\n\
+                     <b>Name:</b> {sender}\n\
+                     <b>Chat:</b> <b>{chat_title}</b>\n\n\
+                     <b><u>Message:</u></b>\n\
+                     <code>{snippet}</code>"
                 ),
                 Some(json!({
                     "inline_keyboard": [[
-                        {"text": "⚙️ Pengaturan Logger", "callback_data": format!("setting:open:{from_id}")}
+                        {"text": "🔗 Message Link", "url": msg_url}
                     ]]
                 })),
             )]
