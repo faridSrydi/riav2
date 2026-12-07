@@ -34,6 +34,8 @@ async fn connect_client(uri: &str, label: &str) -> Result<MongoClient> {
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let inspect_clients = args.iter().any(|a| a == "--inspect-clients");
+    let inspect_filters_wlcm = args.iter().any(|a| a == "--inspect-filters-wlcm");
+    let clean_filter_641527902 = args.iter().any(|a| a == "--clean-filter-641527902");
     let execute = args.iter().any(|a| a == "--execute");
     let only_dbs: Vec<String> = args
         .iter()
@@ -48,6 +50,12 @@ async fn main() -> Result<()> {
 
     if inspect_clients {
         return run_inspect_clients(&dst_client).await;
+    }
+    if inspect_filters_wlcm {
+        return run_inspect_filters_wlcm(&dst_client).await;
+    }
+    if clean_filter_641527902 {
+        return run_clean_filter_641527902(&dst_client).await;
     }
     println!(
         "[OK] Connected to TARGET cluster (mode: {})",
@@ -323,6 +331,67 @@ async fn run_inspect_clients(client: &MongoClient) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+async fn run_inspect_filters_wlcm(client: &MongoClient) -> Result<()> {
+    for (db_name, coll_name) in [
+        ("bot", "filtertextsample"),
+        ("bot", "filtertext"),
+        ("bot", "filterbuttonsample"),
+        ("bot", "filterbutton"),
+        ("ubot", "welcomecek"),
+        ("bot", "welcomecek"),
+        ("bot", "welcometext"),
+        ("bot", "welcome"),
+    ] {
+        let docs: Vec<Document> = client
+            .database(db_name)
+            .collection::<Document>(coll_name)
+            .find(doc! {})
+            .await?
+            .try_collect()
+            .await?;
+        println!("\n=== {db_name}.{coll_name} ({} docs) ===", docs.len());
+        for d in docs {
+            let s = format!("{d:?}");
+            let truncated: String = s.chars().take(260).collect();
+            println!("  {truncated}");
+        }
+    }
+    Ok(())
+}
+
+async fn run_clean_filter_641527902(client: &MongoClient) -> Result<()> {
+    let target_key = "641527902";
+    for coll_name in ["filtertextsample", "filtertext", "filterbuttonsample", "filterbutton"] {
+        let coll = client.database("bot").collection::<Document>(coll_name);
+        let docs: Vec<Document> = coll.find(doc! {}).await?.try_collect().await?;
+        let mut modified = 0usize;
+        for d in docs {
+            let Some(id_val) = d.get("_id").cloned() else {
+                continue;
+            };
+            let mut unset_doc = Document::new();
+            for (top_k, top_v) in &d {
+                if top_k == target_key {
+                    unset_doc.insert(top_k.clone(), "");
+                } else if let bson::Bson::Document(sub) = top_v {
+                    for sub_k in sub.keys() {
+                        if sub_k == target_key {
+                            unset_doc.insert(format!("{top_k}.{sub_k}"), "");
+                        }
+                    }
+                }
+            }
+            if !unset_doc.is_empty() {
+                coll.update_one(doc! { "_id": id_val }, doc! { "$unset": unset_doc })
+                    .await?;
+                modified += 1;
+            }
+        }
+        println!("[CLEAN] bot.{coll_name}: removed key '{target_key}' from {modified} docs");
+    }
     Ok(())
 }
 

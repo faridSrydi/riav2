@@ -639,6 +639,14 @@ impl ClientManager {
         self.hot_cache.load_user(&self.db, uid).await;
         let _ = self.db.add_active_client(uid).await;
 
+        // Pre-warm grammers MemorySession peer cache (top 60 recent PMs/groups/channels)
+        // so commands, `.menu`, `.ping`, `pmwlcm`, and PM filters work instantly after boot!
+        let warm_client = client.clone();
+        tokio::spawn(async move {
+            let mut dialogs = warm_client.iter_dialogs().limit(60);
+            while let Ok(Some(_)) = dialogs.next().await {}
+        });
+
         // Live Telegram UpdateStream loop for this userbot client!
         let upd_mgr = self.clone();
         let upd_client = client.clone();

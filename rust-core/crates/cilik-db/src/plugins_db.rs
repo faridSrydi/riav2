@@ -328,14 +328,15 @@ impl AppDatabase {
                 return Ok(s.eq_ignore_ascii_case("on"));
             }
         }
-        // Backwards-compatible fallback: legacy Ria also stored 8 docs in `bot.welcomecek`
+        // Backwards-compatible fallback: legacy Ria also stored docs in `bot.welcomecek` with key `cek_wlcm` or `cek_welcome`
         let bot_coll: Collection<Document> = self.db_bot().collection("welcomecek");
         if let Some(d) = bot_coll
             .find_one(doc! { "$or": [ { "_id": user_id }, { "user_id": user_id } ] })
             .await?
         {
-            if let Ok(s) = d.get_str("cek_welcome") {
-                return Ok(s.eq_ignore_ascii_case("on"));
+            if let Ok(s) = d.get_str("cek_welcome").or_else(|_| d.get_str("cek_wlcm")) {
+                let clean = s.trim().trim_matches('{').trim_matches('}');
+                return Ok(clean.eq_ignore_ascii_case("on"));
             }
         }
         Ok(false)

@@ -537,9 +537,9 @@ pub(crate) async fn resolve_pm_peer_and_user(
     }
 
     // `UpdateShortMessage` on a fresh MemorySession often lacks the peer's `access_hash` & User entity.
-    // Scan the latest 25 dialogs (1 lightweight RPC) to resolve PeerRef AND verify human vs bot!
+    // Scan the latest 40 dialogs (1 lightweight RPC) to resolve PeerRef AND verify human vs bot!
     if peer_ref_opt.is_none() {
-        let mut dialogs = client.iter_dialogs().limit(25);
+        let mut dialogs = client.iter_dialogs().limit(40);
         while let Ok(Some(dialog)) = dialogs.next().await {
             if let Peer::User(u) = dialog.peer() {
                 if u.id().bare_id_unchecked() == sender_uid {

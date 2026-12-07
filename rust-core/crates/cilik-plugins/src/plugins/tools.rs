@@ -246,9 +246,7 @@ pub async fn cmd_ping(ctx: &CommandContext<'_>) {
         ctx.user_id,
         &owner_name,
     );
-    let _ = ctx
-        .msg
-        .reply(InputMessage::new().text(plain).fmt_entities(entities))
+    ctx.reply_input(InputMessage::new().text(plain).fmt_entities(entities))
         .await;
 }
 
