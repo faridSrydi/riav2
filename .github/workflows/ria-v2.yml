@@ -1,0 +1,59 @@
+name: Build & Release Riaa Userbot V2 (Rust Core + VC Sidecar)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  test-vc-sidecar:
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: vc-sidecar
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile-check & run Python sidecar unit tests
+        run: |
+          python -m py_compile app.py manager.py
+          python -m unittest discover -s tests -v
+
+  test-and-build-rust:
+    # Build on ubuntu-22.04 (glibc 2.35) so binary works on BOTH Ubuntu 22.04 and 24.04 VPSes!
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run all Rust workspace unit tests
+        run: cargo test --workspace
+      - name: Build Linux x86_64 release binary (zero VPS compile needed!)
+        run: cargo build --release --bin cilik-server
+      - name: Strip & verify binary size
+        run: |
+          ls -lh target/release/cilik-server
+          file target/release/cilik-server
+      - name: Upload prebuilt cilik-server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ria-v2-linux-x86_64
+          path: target/release/cilik-server
+      - name: Publish rolling GitHub Release (ria-v2-latest)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view ria-v2-latest >/dev/null 2>&1; then
+            gh release upload ria-v2-latest target/release/cilik-server --clobber
+          else
+            gh release create ria-v2-latest target/release/cilik-server \
+              --title "Riaa Userbot V2 (Latest Linux Binary)" \
+              --notes "Auto-built release binary for Ubuntu 22.04+ / Debian 12+ (x86_64)."
+          fi

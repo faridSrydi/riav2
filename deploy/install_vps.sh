@@ -20,7 +20,7 @@ if [ "${EUID:-$(id -u)}" -ne 0 ]; then
   exit 1
 fi
 
-REPO="${RIA_REPO:-}"
+REPO="${RIA_REPO:-faridSrydi/riav2}"
 TAG="${RIA_TAG:-ria-v2-latest}"
 GH_TOKEN="${GH_TOKEN:-}"
 INSTALL_DIR="/opt/ria-v2"
