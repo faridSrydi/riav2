@@ -322,21 +322,42 @@ impl AppDatabase {
     // ==================== PM WELCOME (`ubot.welcomecek`, `bot.welcome`, `bot.welcometext`) ====================
 
     pub async fn is_pm_welcome_enabled(&self, user_id: i64) -> Result<bool> {
-        let coll: Collection<Document> = self.db_ubot().collection("welcomecek");
-        let found = coll.find_one(doc! { "_id": user_id }).await?;
-        Ok(found
-            .and_then(|d| d.get_str("cek_welcome").ok().map(|s| s.eq_ignore_ascii_case("on")))
-            .unwrap_or(false))
+        let ubot_coll: Collection<Document> = self.db_ubot().collection("welcomecek");
+        if let Some(d) = ubot_coll.find_one(doc! { "_id": user_id }).await? {
+            if let Ok(s) = d.get_str("cek_welcome") {
+                return Ok(s.eq_ignore_ascii_case("on"));
+            }
+        }
+        // Backwards-compatible fallback: legacy Ria also stored 8 docs in `bot.welcomecek`
+        let bot_coll: Collection<Document> = self.db_bot().collection("welcomecek");
+        if let Some(d) = bot_coll
+            .find_one(doc! { "$or": [ { "_id": user_id }, { "user_id": user_id } ] })
+            .await?
+        {
+            if let Ok(s) = d.get_str("cek_welcome") {
+                return Ok(s.eq_ignore_ascii_case("on"));
+            }
+        }
+        Ok(false)
     }
 
     pub async fn set_pm_welcome_enabled(&self, user_id: i64, enabled: bool) -> Result<()> {
+        let val = if enabled { "on" } else { "off" };
         let coll: Collection<Document> = self.db_ubot().collection("welcomecek");
         coll.update_one(
             doc! { "_id": user_id },
-            doc! { "$set": { "cek_welcome": if enabled { "on" } else { "off" } } },
+            doc! { "$set": { "cek_welcome": val } },
         )
         .upsert(true)
         .await?;
+        let bot_coll: Collection<Document> = self.db_bot().collection("welcomecek");
+        let _ = bot_coll
+            .update_one(
+                doc! { "_id": user_id },
+                doc! { "$set": { "cek_welcome": val } },
+            )
+            .upsert(true)
+            .await;
         Ok(())
     }
 
@@ -400,6 +421,17 @@ impl AppDatabase {
             doc! { "$addToSet": { "wlcm": peer_chat_id } },
         )
         .upsert(true)
+        .await?;
+        Ok(())
+    }
+
+    /// Clear the daily sent list for a single user (called when toggling `.pmwlcm on` or `.pmwlcm reset`).
+    pub async fn clear_pm_welcome_daily_for_user(&self, owner_uid: i64) -> Result<()> {
+        let coll: Collection<Document> = self.db_bot().collection("welcome");
+        coll.update_one(
+            doc! { "user_id": owner_uid },
+            doc! { "$set": { "wlcm": bson::Bson::Array(Vec::new()) } },
+        )
         .await?;
         Ok(())
     }

@@ -379,7 +379,12 @@ pub async fn cmd_pmwlcm(ctx: &CommandContext<'_>) {
         "on" | "1" | "true" => {
             ctx.mgr.hot_cache().set_pm_welcome_enabled(ctx.user_id, true);
             let _ = ctx.mgr.db().set_pm_welcome_enabled(ctx.user_id, true).await;
+            let _ = ctx.mgr.db().clear_pm_welcome_daily_for_user(ctx.user_id).await;
             ctx.reply_html("Success! PM Welcome <b>ON</b>").await;
+        }
+        "reset" => {
+            let _ = ctx.mgr.db().clear_pm_welcome_daily_for_user(ctx.user_id).await;
+            ctx.reply_html("Success! PM Welcome daily list <b>RESET</b>").await;
         }
         "off" | "0" | "false" => {
             ctx.mgr.hot_cache().set_pm_welcome_enabled(ctx.user_id, false);
@@ -498,6 +503,105 @@ pub async fn cmd_setpmwlcm(ctx: &CommandContext<'_>) {
         .await;
 }
 
+/// Resolve a PM sender's `PeerRef` + `(full_name, username)` while strictly blocking ALL bots & Telegram service accounts.
+/// Handles `UpdateShortMessage` after fresh boot when grammers' `MemorySession` does not yet have the peer's `access_hash`
+/// by falling back to the 25 most recent dialogs (`iter_dialogs`) before verifying `bot`/`support`.
+/// Fail-closed: returns `None` if sender is a bot, support account, or cannot be verified as a human user.
+pub(crate) async fn resolve_pm_peer_and_user(
+    mgr: &ClientManager,
+    client: &Client,
+    msg: &Message,
+    sender_uid: i64,
+) -> Option<(grammers_session::types::PeerRef, String, Option<String>)> {
+    let known_user = match msg.sender() {
+        Some(Peer::User(u)) => Some(u),
+        _ => match msg.peer() {
+            Some(Peer::User(u)) => Some(u),
+            _ => None,
+        },
+    };
+
+    let mut peer_ref_opt = msg.peer_ref().await.ok().flatten();
+
+    if let Some(u) = known_user {
+        if u.is_bot() || u.support() {
+            mgr.mark_known_bot(sender_uid);
+            return None;
+        }
+        if peer_ref_opt.is_none() {
+            peer_ref_opt = u.to_ref().await.ok().flatten();
+        }
+        if let Some(pr) = peer_ref_opt {
+            return Some((pr, u.full_name(), u.username().map(String::from)));
+        }
+    }
+
+    // `UpdateShortMessage` on a fresh MemorySession often lacks the peer's `access_hash` & User entity.
+    // Scan the latest 25 dialogs (1 lightweight RPC) to resolve PeerRef AND verify human vs bot!
+    if peer_ref_opt.is_none() {
+        let mut dialogs = client.iter_dialogs().limit(25);
+        while let Ok(Some(dialog)) = dialogs.next().await {
+            if let Peer::User(u) = dialog.peer() {
+                if u.id().bare_id_unchecked() == sender_uid {
+                    if u.is_bot() || u.support() {
+                        mgr.mark_known_bot(sender_uid);
+                        return None;
+                    }
+                    if let Ok(Some(pr)) = u.to_ref().await {
+                        return Some((pr, u.full_name(), u.username().map(String::from)));
+                    }
+                    break;
+                }
+            }
+        }
+        peer_ref_opt = msg.peer_ref().await.ok().flatten();
+    }
+
+    let peer_ref = peer_ref_opt?;
+
+    // Verify via `users.getUsers` (fail-closed if RPC fails or sender is a bot/support account)
+    let users = client
+        .invoke(&tl::functions::users::GetUsers {
+            id: vec![peer_ref.into()],
+        })
+        .await
+        .ok()?;
+    let Some(tl::enums::User::User(u)) = users.into_iter().next() else {
+        return None;
+    };
+    if u.bot || u.support {
+        mgr.mark_known_bot(sender_uid);
+        return None;
+    }
+    let full = match (u.first_name.as_deref(), u.last_name.as_deref()) {
+        (Some(f), Some(l)) if !l.is_empty() => format!("{f} {l}"),
+        (Some(f), _) if !f.is_empty() => f.to_string(),
+        _ => "User".to_string(),
+    };
+    Some((peer_ref, full, u.username))
+}
+
+/// Convert legacy Pyrogram `**bold**` markers into HTML `<b>bold</b>` if present.
+fn normalize_legacy_welcome_template(template: &str) -> String {
+    let mut out = String::with_capacity(template.len() + 16);
+    let mut rest = template;
+    while let Some(start) = rest.find("**") {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 2..];
+        if let Some(end) = after_start.find("**") {
+            out.push_str("<b>");
+            out.push_str(&after_start[..end]);
+            out.push_str("</b>");
+            rest = &after_start[end + 2..];
+        } else {
+            out.push_str("**");
+            rest = after_start;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Format Ria PM Welcome placeholders (`{name}`, `{username}`, `{mention}`, `{id}`).
 pub fn format_pm_welcome_text(
     template: &str,
@@ -515,7 +619,8 @@ pub fn format_pm_welcome_text(
         Some(u) => format!("@{}", escape_html(u.trim().trim_start_matches('@'))),
         None => "None".to_string(),
     };
-    template
+    let normalized = normalize_legacy_welcome_template(template);
+    normalized
         .replace("{name}", &safe_name)
         .replace("{username}", &uname_disp)
         .replace("{mention}", &mention)
@@ -551,46 +656,6 @@ pub async fn handle_incoming_pm_welcome(
     {
         return;
     }
-    let known_user = match msg.sender() {
-        Some(Peer::User(u)) => Some(u),
-        _ => match msg.peer() {
-            Some(Peer::User(u)) => Some(u),
-            _ => None,
-        },
-    };
-    let (resolved_fname, resolved_uname) = if let Some(u) = known_user {
-        if u.is_bot() || u.support() {
-            mgr.mark_known_bot(sender_uid);
-            return;
-        }
-        (u.full_name(), u.username().map(String::from))
-    } else {
-        // Fail-closed against ALL bots on UpdateShortMessage
-        let Ok(Some(peer_ref)) = msg.peer_ref().await else {
-            return;
-        };
-        let Ok(users) = client
-            .invoke(&tl::functions::users::GetUsers {
-                id: vec![peer_ref.into()],
-            })
-            .await
-        else {
-            return;
-        };
-        let Some(tl::enums::User::User(u)) = users.into_iter().next() else {
-            return;
-        };
-        if u.bot || u.support {
-            mgr.mark_known_bot(sender_uid);
-            return;
-        }
-        let full = match (u.first_name.as_deref(), u.last_name.as_deref()) {
-            (Some(f), Some(l)) if !l.is_empty() => format!("{f} {l}"),
-            (Some(f), _) if !f.is_empty() => f.to_string(),
-            _ => "User".to_string(),
-        };
-        (full, u.username)
-    };
     if mgr
         .db()
         .has_received_pm_welcome_today(owner_uid, sender_uid)
@@ -600,11 +665,18 @@ pub async fn handle_incoming_pm_welcome(
         return;
     }
 
+    let Some((dest_ref, resolved_fname, resolved_uname)) =
+        resolve_pm_peer_and_user(mgr, client, msg, sender_uid).await
+    else {
+        return;
+    };
+
     let content = match mgr.db().get_pm_welcome_content(owner_uid).await {
         Ok(c) => c,
         Err(_) => return,
     };
 
+    let mut sent_ok = false;
     match content {
         cilik_db::PmWelcomeContent::Text(tpl) => {
             let rendered = format_pm_welcome_text(
@@ -613,13 +685,42 @@ pub async fn handle_incoming_pm_welcome(
                 resolved_uname.as_deref(),
                 sender_uid,
             );
-            let sent = msg.reply(InputMessage::new().html(&rendered)).await;
-            if sent.is_err() {
-                let _ = msg.reply(InputMessage::new().text(&rendered)).await;
+            let res = client
+                .send_message(
+                    dest_ref,
+                    InputMessage::new().html(&rendered).reply_to(Some(msg.id())),
+                )
+                .await;
+            if res.is_ok() {
+                sent_ok = true;
+            } else {
+                let fallback_text = rendered
+                    .replace("<b>", "")
+                    .replace("</b>", "")
+                    .replace("<i>", "")
+                    .replace("</i>", "");
+                match client
+                    .send_message(
+                        dest_ref,
+                        InputMessage::new()
+                            .text(&fallback_text)
+                            .reply_to(Some(msg.id())),
+                    )
+                    .await
+                {
+                    Ok(_) => sent_ok = true,
+                    Err(err) => {
+                        tracing::warn!(
+                            owner_uid,
+                            sender_uid,
+                            "pmwlcm text reply failed: {err}"
+                        );
+                    }
+                }
             }
         }
         cilik_db::PmWelcomeContent::SavedMessageId(saved_id) => {
-            if let (Ok(Some(dest_ref)), Ok(me)) = (msg.peer_ref().await, client.get_me().await) {
+            if let Ok(me) = client.get_me().await {
                 if let Ok(Some(me_ref)) = me.to_ref().await {
                     let fwd = tl::functions::messages::ForwardMessages {
                         silent: false,
@@ -645,14 +746,27 @@ pub async fn handle_incoming_pm_welcome(
                         suggested_post: None,
                         schedule_repeat_period: None,
                     };
-                    let _ = client.invoke(&fwd).await;
+                    match client.invoke(&fwd).await {
+                        Ok(_) => sent_ok = true,
+                        Err(err) => {
+                            tracing::warn!(
+                                owner_uid,
+                                sender_uid,
+                                saved_id,
+                                "pmwlcm media copy failed: {err}"
+                            );
+                        }
+                    }
                 }
             }
         }
     }
 
-    let _ = mgr
-        .db()
-        .mark_pm_welcome_sent_today(owner_uid, sender_uid)
-        .await;
+    // Only mark as sent today if the welcome message actually succeeded!
+    if sent_ok {
+        let _ = mgr
+            .db()
+            .mark_pm_welcome_sent_today(owner_uid, sender_uid)
+            .await;
+    }
 }

@@ -6,7 +6,6 @@ use cilik_db::NoteEntry;
 use grammers_client::message::{InputMessage, Message};
 use grammers_client::peer::Peer;
 use grammers_session::types::PeerKind;
-use grammers_tl_types as tl;
 use serde_json::{json, Value};
 
 /// Validate and normalize a note keyword (single word, no MongoDB-unsafe `.` or `$`).
@@ -652,76 +651,34 @@ pub async fn handle_incoming_filters(
         return;
     }
 
-    let known_user = match msg.sender() {
-        Some(Peer::User(u)) => Some(u),
-        _ => match msg.peer() {
-            Some(Peer::User(u)) => Some(u),
-            _ => None,
-        },
+    let Some((peer_ref, resolved_name, resolved_uname)) =
+        crate::plugins::afk_pm::resolve_pm_peer_and_user(mgr, client, msg, raw_sender_uid).await
+    else {
+        return;
     };
-
-    let (sender_id, sender_name, sender_uname) = if let Some(u) = known_user {
-        if u.is_bot() || u.support() {
-            mgr.mark_known_bot(u.id().bare_id_unchecked());
-            return;
-        }
-        (
-            u.id().bare_id_unchecked(),
-            u.full_name().replace('|', " "),
-            u.username().unwrap_or("-").replace('|', ""),
-        )
-    } else {
-        // Handle `UpdateShortMessage` in PM where Telegram omits the User object.
-        // Fail-closed: if we cannot verify via `users.getUsers` that sender is a human user (not a bot), DO NOT trigger!
-        let Ok(Some(peer_ref)) = msg.peer_ref().await else {
-            return;
-        };
-        let Ok(users) = client
-            .invoke(&tl::functions::users::GetUsers {
-                id: vec![peer_ref.into()],
-            })
-            .await
-        else {
-            return;
-        };
-        let Some(tl::enums::User::User(u)) = users.into_iter().next() else {
-            return;
-        };
-        if u.bot || u.support {
-            mgr.mark_known_bot(raw_sender_uid);
-            return;
-        }
-        let full = match (u.first_name.as_deref(), u.last_name.as_deref()) {
-            (Some(f), Some(l)) if !l.is_empty() => format!("{f} {l}"),
-            (Some(f), _) if !f.is_empty() => f.to_string(),
-            _ => "User".to_string(),
-        };
-        (
-            u.id,
-            full.replace('|', " "),
-            u.username.unwrap_or_else(|| "-".to_string()).replace('|', ""),
-        )
-    };
+    let sender_id = raw_sender_uid;
+    let sender_name = resolved_name.replace('|', " ");
+    let sender_uname = resolved_uname
+        .unwrap_or_else(|| "-".to_string())
+        .replace('|', "");
 
     if entry.has_buttons() || entry.has_media() {
-        if let Ok(Some(peer_ref)) = msg.peer_ref().await {
-            let chat_id = crate::plugins::peer_id_to_bot_api_id(peer_ref.id);
-            let inline_q = format!(
-                "filter_buttonsample {trigger}|{}|{chat_id}|{sender_id}|{sender_uname}|{sender_name}",
-                msg.id()
-            );
-            if crate::plugins::send_inline_to_peer_with_reply(
-                mgr,
-                client,
-                owner_uid,
-                peer_ref,
-                &inline_q,
-                Some(msg.id()),
-            )
-            .await
-            {
-                return;
-            }
+        let chat_id = crate::plugins::peer_id_to_bot_api_id(peer_ref.id);
+        let inline_q = format!(
+            "filter_buttonsample {trigger}|{}|{chat_id}|{sender_id}|{sender_uname}|{sender_name}",
+            msg.id()
+        );
+        if crate::plugins::send_inline_to_peer_with_reply(
+            mgr,
+            client,
+            owner_uid,
+            peer_ref,
+            &inline_q,
+            Some(msg.id()),
+        )
+        .await
+        {
+            return;
         }
     }
 
@@ -737,8 +694,20 @@ pub async fn handle_incoming_filters(
         &sender_uname,
         sender_id,
     );
-    if msg.reply(InputMessage::new().html(&rendered)).await.is_err() {
-        let _ = msg.reply(InputMessage::new().text(&rendered)).await;
+    if client
+        .send_message(
+            peer_ref,
+            InputMessage::new().html(&rendered).reply_to(Some(msg.id())),
+        )
+        .await
+        .is_err()
+    {
+        let _ = client
+            .send_message(
+                peer_ref,
+                InputMessage::new().text(&rendered).reply_to(Some(msg.id())),
+            )
+            .await;
     }
 }
 

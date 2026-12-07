@@ -384,7 +384,8 @@ pub fn is_known_command(name: &str) -> bool {
         | "startvc" | "stopvc" | "vctitle" | "judulos" | "joinvc" | "naik" | "gbut" | "runyek" | "leavevc" | "turun" | "end"
         | "gcast" | "gikes" | "cancelgcast" | "addbl" | "delbl" | "listbl"
         | "del" | "purge" | "pin" | "unpin" | "kick" | "ban" | "unban" | "mute" | "unmute" | "zombies" | "join" | "leave" | "kickme"
-        | "afk" | "unafk" | "pmpermit" | "ok" | "approve" | "no" | "disapprove" | "pmwlcm" | "setpmwlcm"
+        | "afk" | "unafk" | "pmpermit" | "ok" | "approve" | "no" | "disapprove"
+        | "pmwlcm" | "setpmwlcm" | "wlcm" | "setwlcm"
         | "save" | "addnote" | "get" | "sget" | "notes" | "clear" | "delnote" | "delallnote" | "filter" | "filters" | "stop" | "addsudo" | "delsudo" | "listsudo"
         | "ping" | "setemoji" | "alive" | "help" | "menu" | "prefix" | "setprefix" | "id" | "whois" | "info" | "tagall" | "canceltag" | "batal" | "spam" | "dspam" | "tr" | "translate" | "saran"
         | "autoreact" | "delreact" | "listreact" | "lock" | "unlock" | "locks" | "staff" | "admins" | "invite" | "stats"
@@ -408,7 +409,7 @@ pub fn command_plugin_category(cmd: &str) -> &'static str {
         "del" | "purge" | "pin" | "unpin" | "kick" | "ban" | "unban" | "mute" | "unmute"
         | "zombies" | "join" | "leave" | "kickme" => "Admin & Moderasi",
         "afk" | "unafk" | "pmpermit" | "ok" | "approve" | "no" | "disapprove" | "pmwlcm"
-        | "setpmwlcm" => "AFK, PM Permit & Welcome",
+        | "setpmwlcm" | "wlcm" | "setwlcm" => "AFK, PM Permit & Welcome",
         "save" | "addnote" | "get" | "sget" | "notes" | "clear" | "delnote" | "delallnote"
         | "filter" | "filters" | "stop" | "addsudo" | "delsudo" | "listsudo" | "mdhelp"
         | "markdownhelp" => "Notes, Filter & Sudo",
@@ -490,8 +491,8 @@ pub async fn dispatch_command(ctx: CommandContext<'_>) {
         "pmpermit" => afk_pm::cmd_pmpermit(&ctx).await,
         "ok" | "approve" => afk_pm::cmd_approve(&ctx, true).await,
         "no" | "disapprove" => afk_pm::cmd_approve(&ctx, false).await,
-        "pmwlcm" => afk_pm::cmd_pmwlcm(&ctx).await,
-        "setpmwlcm" => afk_pm::cmd_setpmwlcm(&ctx).await,
+        "pmwlcm" | "wlcm" => afk_pm::cmd_pmwlcm(&ctx).await,
+        "setpmwlcm" | "setwlcm" => afk_pm::cmd_setpmwlcm(&ctx).await,
 
         // ==================== NOTES, FILTERS & SUDO ====================
         "save" | "addnote" => notes_filters::cmd_save_note(&ctx).await,
