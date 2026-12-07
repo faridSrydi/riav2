@@ -76,32 +76,32 @@ impl SentCodeDelivery {
     pub fn indonesian_instruction(&self) -> String {
         match self {
             Self::App { length } => format!(
-                "📱 Kode OTP ({length} digit) telah dikirim ke **aplikasi Telegram** Anda (chat resmi Telegram). Jika tidak masuk, tekan tombol **Kirim Ulang OTP** setelah hitung mundur selesai."
+                "📱 Kode OTP ({length} digit) telah dikirim ke <b>aplikasi Telegram</b> Anda (chat resmi Telegram). Jika tidak masuk, tekan tombol <b>Kirim Ulang OTP</b> setelah hitung mundur selesai."
             ),
             Self::Sms { length } => format!(
-                "💬 Kode OTP ({length} digit) telah dikirim melalui **SMS** ke nomor Anda."
+                "💬 Kode OTP ({length} digit) telah dikirim melalui <b>SMS</b> ke nomor Anda."
             ),
             Self::Call { length } => format!(
-                "📞 Telegram sedang **menelepon** nomor Anda untuk membacakan kode OTP ({length} digit)."
+                "📞 Telegram sedang <b>menelepon</b> nomor Anda untuk membacakan kode OTP ({length} digit)."
             ),
             Self::EmailCode {
                 email_pattern,
                 length,
                 ..
             } => format!(
-                "✉️ Kode OTP ({length} digit) telah dikirim ke **Email**: `{email_pattern}`.\nSilakan cek Inbox / Spam email tersebut lalu masukkan kodenya di sini."
+                "✉️ Kode OTP ({length} digit) telah dikirim ke <b>Email</b>: <code>{email_pattern}</code>.\nSilakan cek Inbox / Spam email tersebut lalu masukkan kodenya di sini."
             ),
             Self::SetupEmailRequired { .. } => {
-                "⚠️ Telegram meminta Anda **menghubungkan email login** terlebih dahulu.\nMasukkan alamat email aktif Anda di form ini untuk menerima kode verifikasi email, atau gunakan **Login via QR Code** agar langsung masuk tanpa OTP!".to_string()
+                "⚠️ Telegram meminta Anda <b>menghubungkan email login</b> terlebih dahulu.\nMasukkan alamat email aktif Anda di form ini untuk menerima kode verifikasi email, atau gunakan <b>Login via QR Code</b> agar langsung masuk tanpa OTP!".to_string()
             }
             Self::FragmentSms { url, length } => format!(
-                "🔐 Kode OTP ({length} digit) dikirim melalui **Fragment** ({url})."
+                "🔐 Kode OTP ({length} digit) dikirim melalui <b>Fragment</b> ({url})."
             ),
             Self::FlashCall { .. } | Self::MissedCall { .. } => {
                 "📞 Telegram mengirimkan panggilan verifikasi (Missed/Flash Call). Masukkan digit terakhir sesuai instruksi.".to_string()
             }
             Self::Other { description } => format!(
-                "ℹ️ Kode OTP dikirim melalui metode: `{description}`."
+                "ℹ️ Kode OTP dikirim melalui metode: <code>{description}</code>."
             ),
         }
     }

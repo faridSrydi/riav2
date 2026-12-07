@@ -36,6 +36,7 @@ async fn main() -> Result<()> {
     let inspect_clients = args.iter().any(|a| a == "--inspect-clients");
     let inspect_filters_wlcm = args.iter().any(|a| a == "--inspect-filters-wlcm");
     let clean_filter_641527902 = args.iter().any(|a| a == "--clean-filter-641527902");
+    let clean_stale_prem = args.iter().any(|a| a == "--clean-stale-prem");
     let execute = args.iter().any(|a| a == "--execute");
     let only_dbs: Vec<String> = args
         .iter()
@@ -56,6 +57,9 @@ async fn main() -> Result<()> {
     }
     if clean_filter_641527902 {
         return run_clean_filter_641527902(&dst_client).await;
+    }
+    if clean_stale_prem {
+        return run_clean_stale_prem(&dst_client).await;
     }
     println!(
         "[OK] Connected to TARGET cluster (mode: {})",
@@ -391,6 +395,78 @@ async fn run_clean_filter_641527902(client: &MongoClient) -> Result<()> {
             }
         }
         println!("[CLEAN] bot.{coll_name}: removed key '{target_key}' from {modified} docs");
+    }
+    Ok(())
+}
+
+async fn run_clean_stale_prem(client: &MongoClient) -> Result<()> {
+    use chrono::{DateTime, Utc};
+    use std::collections::HashMap;
+
+    let hello = client.database("admin").run_command(doc! { "hello": 1 }).await?;
+    let server_now: DateTime<Utc> = hello
+        .get_datetime("localTime")
+        .map(|dt| dt.to_chrono())
+        .unwrap_or_else(|_| Utc::now());
+    println!("[INFO] MongoDB Atlas UTC time: {}", server_now.format("%Y-%m-%d %H:%M:%S UTC"));
+
+    let akses_coll = client.database("bot").collection::<Document>("akses");
+    let Some(akses_doc) = akses_coll.find_one(doc! { "sudo": "sudo" }).await? else {
+        println!("[INFO] bot.akses tidak ditemukan.");
+        return Ok(());
+    };
+    let prem_uids: Vec<i64> = akses_doc
+        .get_array("sudoers")
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_i64().or_else(|| v.as_i32().map(|x| x as i64)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let exp_docs: Vec<Document> = client
+        .database("expired")
+        .collection::<Document>("waktuhabis.users")
+        .find(doc! {})
+        .await?
+        .try_collect()
+        .await?;
+    let mut exp_map: HashMap<i64, DateTime<Utc>> = HashMap::new();
+    for d in exp_docs {
+        if let Some(uid) = get_i64(&d, "_id") {
+            if let Ok(dt) = d.get_datetime("date_id") {
+                exp_map.insert(uid, dt.to_chrono());
+            }
+        }
+    }
+
+    let mut kept: Vec<i64> = Vec::new();
+    let mut removed_no_exp: Vec<i64> = Vec::new();
+    let mut removed_expired: Vec<i64> = Vec::new();
+
+    for uid in &prem_uids {
+        match exp_map.get(uid) {
+            Some(exp) if *exp > server_now => kept.push(*uid),
+            Some(_) => removed_expired.push(*uid),
+            None => removed_no_exp.push(*uid),
+        }
+    }
+
+    let kept_bson: Vec<bson::Bson> = kept.iter().map(|&u| bson::Bson::Int64(u)).collect();
+    akses_coll
+        .update_one(
+            doc! { "sudo": "sudo" },
+            doc! { "$set": { "sudoers": kept_bson } },
+        )
+        .await?;
+
+    println!("=== HASIL PEMBERSIHAN bot.akses (PREM) ===");
+    println!("Total prem sebelum  : {}", prem_uids.len());
+    println!("Dihapus (tanpa EXP) : {}", removed_no_exp.len());
+    println!("Dihapus (EXP habis) : {}", removed_expired.len());
+    println!("Dipertahankan (aktif): {}", kept.len());
+    if !kept.is_empty() {
+        println!("UID dipertahankan   : {:?}", kept);
     }
     Ok(())
 }

@@ -91,6 +91,7 @@ pub fn build_router(state: WebState) -> Router {
         // Prem & Revoked Access
         .route("/api/prem", get(api_get_prem))
         .route("/api/prem/remove", post(api_remove_prem))
+        .route("/api/prem/cleanup_stale", post(api_cleanup_stale_prem))
         // Suggestions & Broadcast
         .route("/api/suggestions", get(api_get_suggestions))
         .route("/api/suggestions/delete", post(api_delete_suggestion))
@@ -822,6 +823,51 @@ async fn api_remove_prem(
     Ok(Json(json!({
         "success": true,
         "message": format!("Akses prem user {} dicabut.", form.user_id)
+    })))
+}
+
+async fn api_cleanup_stale_prem(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_admin(&st, &headers)?;
+    let prem_uids = st.db.get_prem().await.unwrap_or_default();
+    let now = Utc::now();
+    let mut removed_no_exp = 0usize;
+    let mut removed_expired = 0usize;
+    let mut kept = 0usize;
+
+    for uid in prem_uids {
+        if st.config.is_admin(uid) {
+            kept += 1;
+            continue;
+        }
+        match st.db.get_date_end(uid).await.ok().flatten() {
+            Some(exp) if exp > now => {
+                kept += 1;
+            }
+            Some(_) => {
+                let _ = st.db.remove_prem(uid).await;
+                removed_expired += 1;
+            }
+            None => {
+                let _ = st.db.remove_prem(uid).await;
+                removed_no_exp += 1;
+            }
+        }
+    }
+
+    let total_removed = removed_no_exp + removed_expired;
+    Ok(Json(json!({
+        "success": true,
+        "removed_total": total_removed,
+        "removed_no_exp": removed_no_exp,
+        "removed_expired": removed_expired,
+        "kept": kept,
+        "message": format!(
+            "Selesai! {} akses prem dibersihkan ({} tanpa EXP, {} expired). Sisa {} prem aktif.",
+            total_removed, removed_no_exp, removed_expired, kept
+        )
     })))
 }
 

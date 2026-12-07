@@ -581,28 +581,8 @@ pub(crate) async fn resolve_pm_peer_and_user(
     Some((peer_ref, full, u.username))
 }
 
-/// Convert legacy Pyrogram `**bold**` markers into HTML `<b>bold</b>` if present.
-fn normalize_legacy_welcome_template(template: &str) -> String {
-    let mut out = String::with_capacity(template.len() + 16);
-    let mut rest = template;
-    while let Some(start) = rest.find("**") {
-        out.push_str(&rest[..start]);
-        let after_start = &rest[start + 2..];
-        if let Some(end) = after_start.find("**") {
-            out.push_str("<b>");
-            out.push_str(&after_start[..end]);
-            out.push_str("</b>");
-            rest = &after_start[end + 2..];
-        } else {
-            out.push_str("**");
-            rest = after_start;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Format Ria PM Welcome placeholders (`{name}`, `{username}`, `{mention}`, `{id}`).
+/// Format Ria PM Welcome placeholders (`{name}`, `{username}`, `{mention}`, `{id}`)
+/// and convert Markdown emphasis (`**bold**`, `__italic__`, `` `code` ``, etc.) into Telegram HTML.
 pub fn format_pm_welcome_text(
     template: &str,
     first_name: &str,
@@ -619,7 +599,7 @@ pub fn format_pm_welcome_text(
         Some(u) => format!("@{}", escape_html(u.trim().trim_start_matches('@'))),
         None => "None".to_string(),
     };
-    let normalized = normalize_legacy_welcome_template(template);
+    let normalized = crate::plugins::markdown_to_telegram_html(template);
     normalized
         .replace("{name}", &safe_name)
         .replace("{username}", &uname_disp)

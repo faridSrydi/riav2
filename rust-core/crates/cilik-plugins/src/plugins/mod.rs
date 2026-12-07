@@ -216,6 +216,146 @@ impl<'a> CommandContext<'a> {
     }
 }
 
+/// Convert common Markdown emphasis (`**bold**`, `__italic__`, `~~strike~~`, `||spoiler||`, `` `code` ``)
+/// into Telegram-compatible HTML while leaving existing HTML tags (`<a href="...">`, `<b>`, `<code>`, etc.)
+/// and URLs untouched. Prevents literal `**text**` stars from appearing in Telegram HTML messages.
+pub fn markdown_to_telegram_html(input: &str) -> String {
+    if !input.contains("**")
+        && !input.contains("__")
+        && !input.contains("~~")
+        && !input.contains("||")
+        && !input.contains('`')
+    {
+        return input.to_string();
+    }
+
+    // Split input into alternating plain-text segments and protected HTML/code/pre segments
+    let mut out = String::with_capacity(input.len() + 32);
+    let mut rest = input;
+    let mut in_code_tag = false;
+    let mut in_pre_tag = false;
+
+    while !rest.is_empty() {
+        if let Some(lt) = rest.find('<') {
+            let text_seg = &rest[..lt];
+            if !text_seg.is_empty() {
+                if in_code_tag || in_pre_tag {
+                    out.push_str(text_seg);
+                } else {
+                    out.push_str(&convert_markdown_segment(text_seg));
+                }
+            }
+            let after_lt = &rest[lt..];
+            if let Some(gt) = after_lt.find('>') {
+                let tag = &after_lt[..=gt];
+                let tag_lower = tag.to_ascii_lowercase();
+                if tag_lower.starts_with("<code") {
+                    in_code_tag = true;
+                } else if tag_lower.starts_with("</code") {
+                    in_code_tag = false;
+                } else if tag_lower.starts_with("<pre") {
+                    in_pre_tag = true;
+                } else if tag_lower.starts_with("</pre") {
+                    in_pre_tag = false;
+                }
+                out.push_str(tag);
+                rest = &after_lt[gt + 1..];
+            } else {
+                // Lone `<` without closing `>` — treat remainder as text
+                if in_code_tag || in_pre_tag {
+                    out.push_str(after_lt);
+                } else {
+                    out.push_str(&convert_markdown_segment(after_lt));
+                }
+                break;
+            }
+        } else {
+            if in_code_tag || in_pre_tag {
+                out.push_str(rest);
+            } else {
+                out.push_str(&convert_markdown_segment(rest));
+            }
+            break;
+        }
+    }
+    out
+}
+
+fn convert_markdown_segment(seg: &str) -> String {
+    // 1. Inline code `` `...` `` first so markdown markers inside backticks stay literal
+    let mut out = String::with_capacity(seg.len() + 16);
+    let mut rest = seg;
+    while let Some(open) = rest.find('`') {
+        let before = &rest[..open];
+        out.push_str(&convert_md_emphasis(before));
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find('`') {
+            let inner = &after[..close];
+            if !inner.is_empty() && !inner.contains('\n') {
+                out.push_str("<code>");
+                out.push_str(&escape_html(inner));
+                out.push_str("</code>");
+                rest = &after[close + 1..];
+                continue;
+            }
+        }
+        out.push('`');
+        rest = after;
+    }
+    out.push_str(&convert_md_emphasis(rest));
+    out
+}
+
+fn convert_md_emphasis(input: &str) -> String {
+    let s = replace_paired_delim(input, "**", "<b>", "</b>", false);
+    let s = replace_paired_delim(&s, "~~", "<s>", "</s>", false);
+    let s = replace_paired_delim(&s, "||", "<tg-spoiler>", "</tg-spoiler>", false);
+    replace_paired_delim(&s, "__", "<i>", "</i>", true)
+}
+
+fn replace_paired_delim(
+    input: &str,
+    delim: &str,
+    open_tag: &str,
+    close_tag: &str,
+    word_boundary_only: bool,
+) -> String {
+    if !input.contains(delim) {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut rest = input;
+    let dlen = delim.len();
+
+    while let Some(start) = rest.find(delim) {
+        let prev_char = rest[..start].chars().next_back();
+        let after_start = &rest[start + dlen..];
+        let boundary_ok = !word_boundary_only
+            || !prev_char.map(|c| c.is_alphanumeric()).unwrap_or(false);
+
+        if boundary_ok {
+            if let Some(end) = after_start.find(delim) {
+                let inner = &after_start[..end];
+                let next_char = after_start[end + dlen..].chars().next();
+                let end_boundary_ok = !word_boundary_only
+                    || !next_char.map(|c| c.is_alphanumeric()).unwrap_or(false);
+                if !inner.trim().is_empty() && !inner.contains("\n\n") && end_boundary_ok {
+                    out.push_str(&rest[..start]);
+                    out.push_str(open_tag);
+                    out.push_str(inner);
+                    out.push_str(close_tag);
+                    rest = &after_start[end + dlen..];
+                    continue;
+                }
+            }
+        }
+        out.push_str(&rest[..start + dlen]);
+        rest = after_start;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Escape user/API-supplied strings before embedding inside Telegram HTML templates.
 /// Prevents `BAD_REQUEST: can't parse entities` silent failures when text contains `<`, `>`, `&`, `"`.
 pub fn escape_html(input: &str) -> String {
@@ -286,7 +426,8 @@ pub async fn edit_or_chunk_plain(
             .edit(InputMessage::new().html(format!("{hdr}\n\n{escaped}")))
             .await
     } else {
-        status.edit(InputMessage::new().text(&first_chunk)).await
+        let formatted = markdown_to_telegram_html(&escape_html(&first_chunk));
+        status.edit(InputMessage::new().html(&formatted)).await
     };
     if first_res.is_err() {
         let _ = status.edit(InputMessage::new().text(&first_chunk)).await;
@@ -296,9 +437,16 @@ pub async fn edit_or_chunk_plain(
     while !remaining.is_empty() && extra_sent < 3 {
         let chunk = truncate_utf8(remaining, 3900);
         remaining = &remaining[chunk.len()..];
-        let _ = client
-            .send_message(chat, InputMessage::new().text(&chunk))
-            .await;
+        let formatted = markdown_to_telegram_html(&escape_html(&chunk));
+        if client
+            .send_message(chat, InputMessage::new().html(&formatted))
+            .await
+            .is_err()
+        {
+            let _ = client
+                .send_message(chat, InputMessage::new().text(&chunk))
+                .await;
+        }
         extra_sent += 1;
     }
 }
@@ -760,6 +908,22 @@ mod tests {
         assert!(out.contains("@riaa_userbot"));
         assert!(out.contains("12345"));
         assert!(out.contains("tg://user?id=12345"));
+    }
+
+    #[test]
+    fn converts_markdown_bold_and_preserves_html_and_urls() {
+        let out = markdown_to_telegram_html(
+            "Halo **Riaa Pro** & __italic__ `**literal**` <a href=\"https://t.me/my__bot\">link</a> ~~coret~~ ||rahasia||",
+        );
+        assert_eq!(
+            out,
+            "Halo <b>Riaa Pro</b> & <i>italic</i> <code>**literal**</code> <a href=\"https://t.me/my__bot\">link</a> <s>coret</s> <tg-spoiler>rahasia</tg-spoiler>"
+        );
+        // Existing <code> tags stay untouched
+        assert_eq!(
+            markdown_to_telegram_html("<code>**stay**</code> **bold**"),
+            "<code>**stay**</code> <b>bold</b>"
+        );
     }
 
     #[test]

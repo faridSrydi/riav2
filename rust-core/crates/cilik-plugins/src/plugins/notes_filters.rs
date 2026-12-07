@@ -237,7 +237,8 @@ pub fn apply_note_placeholders(
         safe_peer.clone()
     };
 
-    template
+    let converted = crate::plugins::markdown_to_telegram_html(template);
+    converted
         .replace("{me}", &safe_me)
         .replace("{name}", &safe_peer)
         .replace("{first}", &safe_peer)

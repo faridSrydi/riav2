@@ -585,6 +585,20 @@ impl BotManager {
                 self.expire_and_unload_user(uid, exp).await;
             }
         }
+
+        // Also prune stale `prem` (`bot.akses`) entries that have no EXP or whose EXP has already passed
+        if let Ok(prem_uids) = self.db.get_prem().await {
+            for uid in prem_uids {
+                if self.config.is_admin(uid) {
+                    continue;
+                }
+                if let Ok(exp) = self.db.get_date_end(uid).await {
+                    if is_subscription_expired(exp, now) {
+                        let _ = self.db.remove_prem(uid).await;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

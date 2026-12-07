@@ -136,7 +136,17 @@ pub async fn run_gcast_for_client(
             continue;
         };
 
-        let mut msg = InputMessage::new().text(text);
+        let has_md = text.contains("**")
+            || text.contains("__")
+            || text.contains("~~")
+            || text.contains("||")
+            || text.contains('`');
+        let mut msg = if has_md {
+            let formatted = crate::plugins::markdown_to_telegram_html(text);
+            InputMessage::new().html(&formatted)
+        } else {
+            InputMessage::new().text(text)
+        };
         if let Some(m) = media {
             msg = msg.copy_media(m);
         }
