@@ -246,7 +246,14 @@ pub async fn cmd_ping(ctx: &CommandContext<'_>) {
         ctx.user_id,
         &owner_name,
     );
-    ctx.reply_input(InputMessage::new().text(plain).fmt_entities(entities))
+    let fallback_html = format!(
+        "<b>🏓 Pong:</b> <code>{delta_str}</code>\n\
+         <b>⏰ Uptime:</b> <code>{uptime}</code>\n\
+         <b>👑 Owner:</b> <a href=\"tg://user?id={}\">{}</a>",
+        ctx.user_id,
+        escape_html(&owner_name)
+    );
+    ctx.reply_entities_or_html(&plain, entities, &fallback_html)
         .await;
 }
 

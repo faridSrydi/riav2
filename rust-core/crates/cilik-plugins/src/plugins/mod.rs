@@ -16,7 +16,7 @@ use crate::command::ParsedCommand;
 use crate::manager::ClientManager;
 use grammers_client::message::{InputMessage, Message};
 use grammers_client::Client;
-use grammers_session::types::{PeerId, PeerKind, PeerRef};
+use grammers_session::types::{PeerAuth, PeerId, PeerKind, PeerRef};
 
 /// Shared execution context passed to every userbot plugin command handler.
 pub struct CommandContext<'a> {
@@ -28,6 +28,13 @@ pub struct CommandContext<'a> {
 }
 
 impl<'a> CommandContext<'a> {
+    /// Returns `true` when this command was executed inside the user's Saved Messages chat.
+    pub fn is_saved_messages(&self) -> bool {
+        let pid = self.msg.peer_id();
+        pid == PeerId::self_user()
+            || (pid.kind() == PeerKind::User && pid.bare_id() == Some(self.user_id))
+    }
+
     /// Send an `InputMessage` reply to the current chat (PM, Saved Messages, Group, or Channel),
     /// automatically resolving missing `access_hash` on `UpdateShortMessage` via `current_peer_ref()`.
     pub async fn reply_input(&self, msg_builder: InputMessage) {
@@ -45,6 +52,78 @@ impl<'a> CommandContext<'a> {
             .msg
             .reply(InputMessage::new().text("⚠️ Gagal mengirim balasan."))
             .await;
+    }
+
+    /// Send a formatted message with explicit TL `MessageEntity` list (e.g. Premium `.ping`
+    /// with custom emoji + mention), retrying without `reply_to`, via `InputPeer::PeerSelf`
+    /// in Saved Messages, and falling back to `fallback_html` if entities are rejected.
+    pub async fn reply_entities_or_html(
+        &self,
+        plain: &str,
+        entities: Vec<grammers_tl_types::enums::MessageEntity>,
+        fallback_html: &str,
+    ) {
+        if let Some(peer_ref) = self.current_peer_ref().await {
+            if self
+                .client
+                .send_message(
+                    peer_ref,
+                    InputMessage::new()
+                        .text(plain)
+                        .fmt_entities(entities.clone())
+                        .reply_to(Some(self.msg.id())),
+                )
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            if self
+                .client
+                .send_message(
+                    peer_ref,
+                    InputMessage::new()
+                        .text(plain)
+                        .fmt_entities(entities.clone()),
+                )
+                .await
+                .is_ok()
+            {
+                return;
+            }
+        }
+        if self.is_saved_messages() {
+            let self_ref = PeerRef {
+                id: PeerId::self_user(),
+                auth: PeerAuth::default(),
+            };
+            if self
+                .client
+                .send_message(
+                    self_ref,
+                    InputMessage::new()
+                        .text(plain)
+                        .fmt_entities(entities.clone())
+                        .reply_to(Some(self.msg.id())),
+                )
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            if self
+                .client
+                .send_message(
+                    self_ref,
+                    InputMessage::new().text(plain).fmt_entities(entities),
+                )
+                .await
+                .is_ok()
+            {
+                return;
+            }
+        }
+        self.reply_html(fallback_html).await;
     }
 
     pub async fn reply_html(&self, html: impl AsRef<str>) {
@@ -79,13 +158,45 @@ impl<'a> CommandContext<'a> {
                 return;
             }
         }
+        if self.is_saved_messages() {
+            let self_ref = PeerRef {
+                id: PeerId::self_user(),
+                auth: PeerAuth::default(),
+            };
+            if self
+                .client
+                .send_message(
+                    self_ref,
+                    InputMessage::new().html(html_str).reply_to(Some(self.msg.id())),
+                )
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            if self
+                .client
+                .send_message(self_ref, InputMessage::new().html(html_str))
+                .await
+                .is_ok()
+            {
+                return;
+            }
+        }
         if self
             .msg
             .reply(InputMessage::new().html(html_str))
             .await
             .is_err()
         {
-            let _ = self.msg.reply(InputMessage::new().text(html_str)).await;
+            if let Err(e) = self.msg.reply(InputMessage::new().text(html_str)).await {
+                tracing::warn!(
+                    user_id = self.user_id,
+                    peer_id = ?self.msg.peer_id(),
+                    error = %e,
+                    "reply_html exhausted all send fallbacks"
+                );
+            }
         }
     }
 
@@ -155,17 +266,21 @@ impl<'a> CommandContext<'a> {
             return Some(pr);
         }
         let target_id = self.msg.peer_id();
-        // Fast path for Saved Messages (chat with self)
-        if target_id.kind() == PeerKind::User && target_id.bare_id_unchecked() == self.user_id {
+        // Guaranteed fast path for Saved Messages (chat with self)
+        if self.is_saved_messages() {
             if let Ok(me) = self.client.get_me().await {
                 if let Ok(Some(pr)) = me.to_ref().await {
                     return Some(pr);
                 }
             }
+            return Some(PeerRef {
+                id: PeerId::self_user(),
+                auth: PeerAuth::default(),
+            });
         }
-        // Fallback: scan the latest 50 dialogs (the chat where this command was JUST sent is at the top!)
+        // Fallback: scan the latest 60 dialogs (the chat where this command was JUST sent is at the top!)
         // This also populates grammers' in-memory session cache so subsequent calls are O(1).
-        let mut dialogs = self.client.iter_dialogs().limit(50);
+        let mut dialogs = self.client.iter_dialogs().limit(60);
         while let Ok(Some(dialog)) = dialogs.next().await {
             let peer = dialog.peer();
             if peer.id() == target_id {
@@ -179,7 +294,12 @@ impl<'a> CommandContext<'a> {
     }
 
     pub fn chat_id_signed(&self) -> i64 {
-        peer_id_to_bot_api_id(self.msg.peer_id())
+        let pid = self.msg.peer_id();
+        if pid == PeerId::self_user() {
+            self.user_id
+        } else {
+            peer_id_to_bot_api_id(pid)
+        }
     }
 
     /// Query the configured assistant bot (`USERNAME_BOT`) inline and send the first result to this chat.
@@ -616,10 +736,13 @@ pub(crate) fn extract_sent_msg_id_from_updates(updates: &grammers_tl_types::enum
 
 /// Convert `grammers` `PeerId` to Bot-API / Pyrogram-style signed chat ID (`-100...` for channels).
 pub fn peer_id_to_bot_api_id(pid: PeerId) -> i64 {
+    let Some(bare) = pid.bare_id() else {
+        return 0;
+    };
     match pid.kind() {
-        PeerKind::User => pid.bare_id_unchecked(),
-        PeerKind::Chat => -pid.bare_id_unchecked(),
-        PeerKind::Channel => -1_000_000_000_000 - pid.bare_id_unchecked(),
+        PeerKind::User => bare,
+        PeerKind::Chat => -bare,
+        PeerKind::Channel => -1_000_000_000_000 - bare,
     }
 }
 

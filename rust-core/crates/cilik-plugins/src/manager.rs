@@ -15,7 +15,8 @@ use dashmap::{DashMap, DashSet};
 use grammers_client::update::Update;
 use grammers_client::Client;
 use grammers_mtsender::{SenderPool, UpdatesConfiguration};
-use grammers_session::types::PeerRef;
+use grammers_session::types::{PeerAuth, PeerId, PeerInfo, PeerKind, PeerRef};
+use grammers_session::Session;
 use grammers_tl_types as tl;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -626,10 +627,24 @@ impl ClientManager {
             anyhow::bail!("Session for user {uid} is unauthorized/revoked");
         }
 
-        let my_username = client
-            .get_me()
-            .await
-            .ok()
+        let me_user = client.get_me().await.ok();
+        if let Some(ref me) = me_user {
+            if let tl::enums::User::User(raw_u) = &me.raw {
+                // Cache self peer WITH real access_hash BEFORE `stream_updates` starts so:
+                // 1) `UpdatesReceiver` sees `session.peer(PeerId::self_user()).is_some()` and runs `updates.getState()`
+                // 2) Saved Messages `peer_ref()` and Premium `.ping` `MentionName` resolve in O(1)!
+                let _ = session
+                    .cache_peer(PeerInfo::User {
+                        id: raw_u.id,
+                        auth: raw_u.access_hash.map(PeerAuth::from_hash),
+                        bot: Some(raw_u.bot),
+                        is_self: Some(true),
+                    })
+                    .await;
+            }
+        }
+        let my_username = me_user
+            .as_ref()
             .and_then(|u| u.username().map(|s| s.to_string()));
 
         let user_prefixes = self.db.get_prefixes(uid).await.unwrap_or_else(|_| {
@@ -751,8 +766,17 @@ impl ClientManager {
             return;
         }
 
-        let is_self = msg.outgoing();
-        let sender_uid = msg.sender_id().map(|p| p.bare_id_unchecked());
+        let peer_id = msg.peer_id();
+        let is_saved_messages = peer_id == PeerId::self_user()
+            || (peer_id.kind() == PeerKind::User && peer_id.bare_id() == Some(owner_uid));
+        let sender_uid = msg.sender_id().and_then(|p| {
+            if p == PeerId::self_user() {
+                Some(owner_uid)
+            } else {
+                p.bare_id()
+            }
+        });
+        let is_self = msg.outgoing() || is_saved_messages || sender_uid == Some(owner_uid);
 
         // Check command execution for owner OR authorized SUDO users (O(1) RAM lookup!)
         let is_sudo = if is_self {
