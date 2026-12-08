@@ -3,7 +3,7 @@ use crate::pipeline::{CopyEngine, TransferProgress};
 use anyhow::{anyhow, Context, Result};
 use grammers_client::message::{InputMessage, Message};
 use grammers_client::Client;
-use grammers_session::types::{PeerId, PeerRef};
+use grammers_session::types::{PeerAuth, PeerId, PeerRef};
 use grammers_tl_types as tl;
 use rand::Rng;
 use std::collections::HashSet;
@@ -203,20 +203,227 @@ pub fn extract_from_message_media(media: &tl::enums::MessageMedia) -> Option<Ext
     }
 }
 
-/// Resolve a `PeerRef` for a private channel ID (`t.me/c/<channel_id>/...`) by scanning dialogs.
+fn extract_channel_peer_ref(
+    chats: &[tl::enums::Chat],
+    target_channel_id: i64,
+    target_peer_id: PeerId,
+    linked_candidates: &mut Vec<(i64, i64)>,
+    seen_candidates: &mut HashSet<i64>,
+) -> Option<PeerRef> {
+    for chat in chats {
+        match chat {
+            tl::enums::Chat::Channel(c) => {
+                if c.id == target_channel_id {
+                    if let Some(hash) = c.access_hash {
+                        return Some(PeerRef {
+                            id: target_peer_id,
+                            auth: PeerAuth::from_hash(hash),
+                        });
+                    }
+                }
+                if (c.has_link || c.linked_monoforum_id == Some(target_channel_id))
+                    && seen_candidates.insert(c.id)
+                {
+                    if let Some(hash) = c.access_hash {
+                        linked_candidates.push((c.id, hash));
+                    }
+                }
+            }
+            tl::enums::Chat::ChannelForbidden(cf) if cf.id == target_channel_id => {
+                return Some(PeerRef {
+                    id: target_peer_id,
+                    auth: PeerAuth::from_hash(cf.access_hash),
+                });
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Resolve a `PeerRef` for a private channel/supergroup ID (`t.me/c/<channel_id>/...`):
+/// 1) O(1) direct `channels.GetChannels` check
+/// 2) Safe raw `messages.GetDialogs` scan across both Main Chats (`folder_id: None`) and
+///    Archived Chats (`folder_id: Some(1)`), avoiding grammers `Dialog::peer_ref().unwrap()` panics
+/// 3) Linked Discussion Supergroup (`?thread=...` / Channel Comments) lookup via
+///    `channels.GetFullChannel` on joined broadcast channels with `has_link == true` (allows copying
+///    from comment threads even when the user never joined the discussion group!)
 pub async fn resolve_private_channel_peer(client: &Client, channel_id: i64) -> Result<PeerRef> {
     let target = PeerId::channel(channel_id)
         .ok_or_else(|| anyhow!("Channel ID tidak valid: {channel_id}"))?;
-    let mut dialogs = client.iter_dialogs();
-    while let Some(dialog) = dialogs.next().await? {
-        if dialog.peer().id() == target {
-            if let Ok(Some(pref)) = dialog.peer().to_ref().await {
-                return Ok(pref);
-            }
+
+    let mut linked_candidates: Vec<(i64, i64)> = Vec::new();
+    let mut seen_candidates: HashSet<i64> = HashSet::new();
+
+    // 1. Fast O(1) attempt via `channels.GetChannels`
+    if let Ok(res) = client
+        .invoke(&tl::functions::channels::GetChannels {
+            id: vec![tl::enums::InputChannel::Channel(tl::types::InputChannel {
+                channel_id,
+                access_hash: 0,
+            })],
+        })
+        .await
+    {
+        if let Some(pref) = extract_channel_peer_ref(
+            &res.chats(),
+            channel_id,
+            target,
+            &mut linked_candidates,
+            &mut seen_candidates,
+        ) {
+            return Ok(pref);
         }
     }
+
+    // 2. Safe paginated raw `messages.GetDialogs` scan (Main + Archived folder_id=1)
+    for folder_id in [None, Some(1)] {
+        let mut offset_date = 0i32;
+        let mut offset_id = 0i32;
+        let mut offset_peer = tl::enums::InputPeer::Empty;
+        let mut exclude_pinned = false;
+
+        for _page in 0..8 {
+            let req = tl::functions::messages::GetDialogs {
+                exclude_pinned,
+                folder_id,
+                offset_date,
+                offset_id,
+                offset_peer,
+                limit: 100,
+                hash: 0,
+            };
+            let Ok(resp) = client.invoke(&req).await else {
+                break;
+            };
+            let (dialogs, messages, users, chats, is_last) = match resp {
+                tl::enums::messages::Dialogs::Dialogs(d) => {
+                    (d.dialogs, d.messages, d.users, d.chats, true)
+                }
+                tl::enums::messages::Dialogs::Slice(d) => {
+                    let last = d.dialogs.len() < 100;
+                    (d.dialogs, d.messages, d.users, d.chats, last)
+                }
+                tl::enums::messages::Dialogs::NotModified(_) => break,
+            };
+
+            if let Some(pref) = extract_channel_peer_ref(
+                &chats,
+                channel_id,
+                target,
+                &mut linked_candidates,
+                &mut seen_candidates,
+            ) {
+                return Ok(pref);
+            }
+
+            if is_last || dialogs.is_empty() {
+                break;
+            }
+
+            // Compute safe next-page offset without unwrapping missing hashes
+            let last_peer = match dialogs.last() {
+                Some(tl::enums::Dialog::Dialog(d)) => Some(&d.peer),
+                Some(tl::enums::Dialog::Folder(d)) => Some(&d.peer),
+                _ => None,
+            };
+            let Some(lp) = last_peer else {
+                break;
+            };
+            let next_input_peer = match lp {
+                tl::enums::Peer::User(pu) => users
+                    .iter()
+                    .find_map(|u| match u {
+                        tl::enums::User::User(raw) if raw.id == pu.user_id => {
+                            Some(tl::enums::InputPeer::User(tl::types::InputPeerUser {
+                                user_id: raw.id,
+                                access_hash: raw.access_hash.unwrap_or(0),
+                            }))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(tl::enums::InputPeer::Empty),
+                tl::enums::Peer::Chat(pc) => {
+                    tl::enums::InputPeer::Chat(tl::types::InputPeerChat {
+                        chat_id: pc.chat_id,
+                    })
+                }
+                tl::enums::Peer::Channel(pch) => chats
+                    .iter()
+                    .find_map(|c| match c {
+                        tl::enums::Chat::Channel(raw) if raw.id == pch.channel_id => Some(
+                            tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
+                                channel_id: raw.id,
+                                access_hash: raw.access_hash.unwrap_or(0),
+                            }),
+                        ),
+                        tl::enums::Chat::ChannelForbidden(raw) if raw.id == pch.channel_id => {
+                            Some(tl::enums::InputPeer::Channel(
+                                tl::types::InputPeerChannel {
+                                    channel_id: raw.id,
+                                    access_hash: raw.access_hash,
+                                },
+                            ))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(tl::enums::InputPeer::Empty),
+            };
+            if matches!(next_input_peer, tl::enums::InputPeer::Empty) {
+                break;
+            }
+
+            let (next_id, next_date) = messages
+                .iter()
+                .rev()
+                .find_map(|m| match m {
+                    tl::enums::Message::Message(raw) => Some((raw.id, raw.date)),
+                    tl::enums::Message::Service(raw) => Some((raw.id, raw.date)),
+                    _ => None,
+                })
+                .unwrap_or((0, 0));
+
+            exclude_pinned = true;
+            offset_id = next_id;
+            offset_date = next_date;
+            offset_peer = next_input_peer;
+        }
+    }
+
+    // 3. Fallback for Channel Comment Threads (`?thread=...`): inspect linked discussion supergroups
+    // of joined broadcast channels (`has_link == true`), allowing copy even without joining the discussion group!
+    for (cand_id, cand_hash) in linked_candidates.into_iter().take(40) {
+        let Ok(tl::enums::messages::ChatFull::Full(full)) = client
+            .invoke(&tl::functions::channels::GetFullChannel {
+                channel: tl::enums::InputChannel::Channel(tl::types::InputChannel {
+                    channel_id: cand_id,
+                    access_hash: cand_hash,
+                }),
+            })
+            .await
+        else {
+            continue;
+        };
+        let mut dummy_vec = Vec::new();
+        let mut dummy_set = HashSet::new();
+        if let Some(pref) = extract_channel_peer_ref(
+            &full.chats,
+            channel_id,
+            target,
+            &mut dummy_vec,
+            &mut dummy_set,
+        ) {
+            debug!(
+                channel_id,
+                parent_channel_id = cand_id,
+                "Resolved linked discussion group via parent broadcast channel"
+            );
+            return Ok(pref);
+        }
+    }
+
     Err(anyhow!(
-        "Channel/Grup privat `-100{channel_id}` tidak ditemukan di daftar chat akun ini. Pastikan akun sudah bergabung."
+        "Channel/Grup privat `-100{channel_id}` tidak ditemukan di daftar chat, arsip, maupun grup komentar channel akun ini. Pastikan akun Telegram userbot ini sudah bergabung ke channel/grup tersebut."
     ))
 }
 

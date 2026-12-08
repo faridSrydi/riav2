@@ -24,7 +24,15 @@ pub enum TelegramLink {
 impl TelegramLink {
     /// Parse any standard `t.me` / `telegram.me` URL (with or without query params like `?single`).
     pub fn parse(raw: &str) -> Result<Self> {
-        let cleaned = raw.trim().split('?').next().unwrap_or("").trim_end_matches('/');
+        let cleaned = raw
+            .trim()
+            .split('?')
+            .next()
+            .unwrap_or("")
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/');
 
         static RE_STORY: OnceLock<Regex> = OnceLock::new();
         static RE_PRIVATE_TOPIC: OnceLock<Regex> = OnceLock::new();
@@ -140,6 +148,24 @@ mod tests {
             TelegramLink::Story {
                 username: "johndoe".to_string(),
                 story_id: 42,
+            }
+        );
+
+        assert_eq!(
+            TelegramLink::parse("https://t.me/c/3709241257/7313?single&thread=7308").unwrap(),
+            TelegramLink::PrivateMessage {
+                channel_id: 3709241257,
+                topic_id: None,
+                message_id: 7313,
+            }
+        );
+
+        assert_eq!(
+            TelegramLink::parse("https://t.me/c/3892824394/13/20983?single").unwrap(),
+            TelegramLink::PrivateMessage {
+                channel_id: 3892824394,
+                topic_id: Some(13),
+                message_id: 20983,
             }
         );
 
