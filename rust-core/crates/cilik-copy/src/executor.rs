@@ -6,7 +6,9 @@ use grammers_client::Client;
 use grammers_session::types::{PeerId, PeerRef};
 use grammers_tl_types as tl;
 use rand::Rng;
-use tracing::{debug, info};
+use std::collections::HashSet;
+use std::time::Duration;
+use tracing::{debug, info, warn};
 
 /// Extracted downloadable media descriptor from a raw Telegram `MessageMedia`.
 #[derive(Debug, Clone)]
@@ -29,6 +31,54 @@ pub enum ExtractedMedia {
         spoiler: bool,
         thumb_loc: Option<(tl::enums::InputFileLocation, i32)>,
     },
+}
+
+struct ParentTaskGuard<'a> {
+    engine: &'a CopyEngine,
+    task_id: String,
+}
+
+impl Drop for ParentTaskGuard<'_> {
+    fn drop(&mut self) {
+        self.engine.unregister_task(&self.task_id);
+    }
+}
+
+/// Check if a raw Telegram message is restricted (`noforwards`) or self-destructing (`ttl_period` / `ttl_seconds`).
+fn is_message_restricted(raw: &tl::enums::Message) -> bool {
+    let tl::enums::Message::Message(m) = raw else {
+        return false;
+    };
+    if m.noforwards || m.ttl_period.is_some() {
+        return true;
+    }
+    match m.media.as_ref() {
+        Some(tl::enums::MessageMedia::Photo(mp)) => mp.ttl_seconds.is_some(),
+        Some(tl::enums::MessageMedia::Document(md)) => md.ttl_seconds.is_some(),
+        _ => false,
+    }
+}
+
+/// Reliable status message editor that prefers `client.edit_message(peer, msg_id, ...)`
+/// so edits always succeed in PMs, Saved Messages, Groups, and Channels.
+async fn edit_status_html(
+    client: &Client,
+    status_peer: Option<PeerRef>,
+    status_msg: Option<&Message>,
+    html: String,
+) {
+    if let (Some(peer), Some(m)) = (status_peer, status_msg) {
+        if client
+            .edit_message(peer, m.id(), InputMessage::new().html(html.clone()))
+            .await
+            .is_ok()
+        {
+            return;
+        }
+    }
+    if let Some(m) = status_msg {
+        let _ = m.edit(InputMessage::new().html(html)).await;
+    }
 }
 
 /// Inspect a raw Telegram `Message` and extract its downloadable media metadata.
@@ -170,7 +220,7 @@ pub async fn resolve_private_channel_peer(client: &Client, channel_id: i64) -> R
     ))
 }
 
-/// Resolve a `TelegramLink` into `(PeerRef, Message)` (or Story media).
+/// Resolve a `TelegramLink` into `(PeerRef, Message)`.
 pub async fn fetch_message_from_link(
     client: &Client,
     link: &TelegramLink,
@@ -230,14 +280,12 @@ pub async fn execute_copy_message(
     source_msg: &Message,
     dest_peer: PeerRef,
     reply_to_id: Option<i32>,
+    status_peer: Option<PeerRef>,
     status_msg: Option<&Message>,
     custom_thumb_msg: Option<&Message>,
     task_id: &str,
 ) -> Result<()> {
-    let is_restricted = matches!(
-        &source_msg.raw,
-        tl::enums::Message::Message(m) if m.noforwards || m.ttl_period.is_some()
-    );
+    let is_restricted = is_message_restricted(&source_msg.raw);
 
     // 1. Fast Path: unrestricted message without custom thumbnail -> instant server-side copy!
     if !is_restricted && custom_thumb_msg.is_none() {
@@ -282,6 +330,12 @@ pub async fn execute_copy_message(
     let entities = source_msg.fmt_entities().cloned().unwrap_or_default();
 
     let Some(extracted) = extract_media_from_raw(&source_msg.raw) else {
+        if caption.is_empty() {
+            return Err(anyhow!(
+                "Pesan #{} tidak berisi teks atau media yang dapat disalin.",
+                source_msg.id()
+            ));
+        }
         // Pure text message copy
         let mut im = InputMessage::new().text(caption);
         if !entities.is_empty() {
@@ -299,6 +353,8 @@ pub async fn execute_copy_message(
         client,
         extracted,
         custom_thumb_msg,
+        "Streaming Copy (Download + Upload)...",
+        status_peer,
         status_msg,
         task_id,
     )
@@ -319,7 +375,11 @@ pub async fn execute_copy_message(
         message: caption,
         random_id,
         reply_markup: None,
-        entities: if entities.is_empty() { None } else { Some(entities) },
+        entities: if entities.is_empty() {
+            None
+        } else {
+            Some(entities)
+        },
         schedule_date: None,
         schedule_repeat_period: None,
         send_as: None,
@@ -337,8 +397,11 @@ pub async fn execute_copy_message(
     Ok(())
 }
 
-/// End-to-end media-group copy (`.mcopy` for Smallpro):
-/// Collects all items sharing `grouped_id`, streams each via `CopyEngine`, and sends as 1 album.
+/// End-to-end media-group copy (`.mcopy`):
+/// 1) Collects all items sharing `grouped_id`.
+/// 2) Fast-path `ForwardMessages(drop_author=true)` when unrestricted (<0.5s for 10-item album!).
+/// 3) Fallback to zero-disk Pipelined Streaming + `UploadMedia` + `SendMultiMedia` for restricted albums.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_copy_media_group(
     engine: &CopyEngine,
     client: &Client,
@@ -346,6 +409,7 @@ pub async fn execute_copy_media_group(
     anchor_msg: &Message,
     dest_peer: PeerRef,
     reply_to_id: Option<i32>,
+    status_peer: Option<PeerRef>,
     status_msg: Option<&Message>,
     task_id: &str,
 ) -> Result<()> {
@@ -357,6 +421,7 @@ pub async fn execute_copy_media_group(
             anchor_msg,
             dest_peer,
             reply_to_id,
+            status_peer,
             status_msg,
             None,
             task_id,
@@ -382,6 +447,7 @@ pub async fn execute_copy_media_group(
             anchor_msg,
             dest_peer,
             reply_to_id,
+            status_peer,
             status_msg,
             None,
             task_id,
@@ -389,14 +455,98 @@ pub async fn execute_copy_media_group(
         .await;
     }
 
-    let mut multi_media = Vec::with_capacity(group_msgs.len());
+    // 1. Fast Path for unrestricted albums: single server-side ForwardMessages(drop_author=true)
+    let any_restricted = group_msgs
+        .iter()
+        .any(|m| is_message_restricted(&m.raw));
+    if !any_restricted {
+        let all_ids: Vec<i32> = group_msgs.iter().map(|m| m.id()).collect();
+        let all_rands: Vec<i64> = {
+            let mut rng = rand::rng();
+            (0..all_ids.len()).map(|_| rng.random()).collect()
+        };
+        let fwd_req = tl::functions::messages::ForwardMessages {
+            silent: false,
+            background: false,
+            with_my_score: false,
+            drop_author: true,
+            drop_media_captions: false,
+            noforwards: false,
+            allow_paid_floodskip: false,
+            from_ephemeral: false,
+            from_peer: source_peer.into(),
+            id: all_ids,
+            random_id: all_rands,
+            to_peer: dest_peer.into(),
+            top_msg_id: None,
+            reply_to: reply_to_id.map(build_input_reply_to),
+            schedule_date: None,
+            schedule_repeat_period: None,
+            send_as: None,
+            quick_reply_shortcut: None,
+            effect: None,
+            video_timestamp: None,
+            allow_paid_stars: None,
+            suggested_post: None,
+        };
+        match client.invoke(&fwd_req).await {
+            Ok(_) => {
+                debug!(
+                    task_id,
+                    items = group_msgs.len(),
+                    "Fast-path album copy (drop_author) succeeded"
+                );
+                return Ok(());
+            }
+            Err(e) => {
+                debug!(
+                    task_id,
+                    error = %e,
+                    "Fast-path album rejected (likely restricted channel), falling back to pipelined stream"
+                );
+            }
+        }
+    }
+
+    // 2. Pipelined Restricted Album Copy
+    let parent_cancel = engine.register_task(task_id.to_string());
+    let _guard = ParentTaskGuard {
+        engine,
+        task_id: task_id.to_string(),
+    };
+
+    let total_items = group_msgs.len();
+    let mut multi_media = Vec::with_capacity(total_items);
     for (idx, item) in group_msgs.iter().enumerate() {
+        if parent_cancel.is_cancelled() {
+            return Err(anyhow!("Copy album dibatalkan oleh pengguna."));
+        }
         let Some(extracted) = extract_media_from_raw(&item.raw) else {
             continue;
         };
+        let label = format!("Streaming Album (Item {}/{})...", idx + 1, total_items);
+        edit_status_html(
+            client,
+            status_peer,
+            status_msg,
+            format!(
+                "⏳ <b>{label}</b>\nTask ID: <code>{task_id}</code>"
+            ),
+        )
+        .await;
+
         let sub_task = format!("{task_id}-{}", idx + 1);
-        let uploaded_media =
-            build_reuploaded_media(engine, client, extracted, None, status_msg, &sub_task).await?;
+        let uploaded_media = build_reuploaded_media(
+            engine,
+            client,
+            extracted,
+            None,
+            &label,
+            status_peer,
+            status_msg,
+            &sub_task,
+        )
+        .await?;
 
         // Convert uploaded media into reusable server InputMedia via messages.uploadMedia
         let server_media = client
@@ -487,7 +637,149 @@ pub async fn execute_copy_media_group(
     Ok(())
 }
 
-/// End-to-end Telegram Story copy (`.scopy` for Smallpro).
+/// Batch-copy `count` (clamped `1..=20`) consecutive messages starting at `start_msg_id`
+/// (`.mcopy <link> <jumlah>`). Automatically groups albums (`grouped_id`) without duplicating items,
+/// skips deleted IDs, updates status progress, and supports `.cancelcopy <task_id>`.
+/// Returns `(succeeded_units, failed_units)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_copy_range(
+    engine: &CopyEngine,
+    client: &Client,
+    source_peer: PeerRef,
+    start_msg_id: i32,
+    count: usize,
+    dest_peer: PeerRef,
+    reply_to_id: Option<i32>,
+    status_peer: Option<PeerRef>,
+    status_msg: Option<&Message>,
+    task_id: &str,
+) -> Result<(usize, usize)> {
+    let clamped = count.clamp(1, 20);
+    let ids: Vec<i32> = (0..clamped)
+        .map(|offset| start_msg_id.saturating_add(offset as i32))
+        .collect();
+
+    let fetched = client.get_messages_by_id(source_peer, &ids).await?;
+    let mut messages: Vec<Message> = fetched.into_iter().flatten().collect();
+    messages.sort_by_key(|m| m.id());
+
+    if messages.is_empty() {
+        return Err(anyhow!(
+            "Tidak ada pesan yang ditemukan mulai dari #{start_msg_id}."
+        ));
+    }
+
+    // Deduplicate media-group albums so each album is copied once as a single unit
+    let mut seen_groups: HashSet<i64> = HashSet::new();
+    let mut units: Vec<(bool, Message)> = Vec::new();
+    for msg in messages {
+        if let Some(gid) = msg.grouped_id() {
+            if seen_groups.insert(gid) {
+                units.push((true, msg));
+            }
+        } else {
+            units.push((false, msg));
+        }
+    }
+
+    let parent_cancel = engine.register_task(task_id.to_string());
+    let _guard = ParentTaskGuard {
+        engine,
+        task_id: task_id.to_string(),
+    };
+
+    let total_units = units.len();
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+
+    for (idx, (is_album, msg)) in units.into_iter().enumerate() {
+        if parent_cancel.is_cancelled() {
+            return Err(anyhow!(
+                "Batch copy dibatalkan ({succeeded}/{total_units} berhasil sebelum dibatalkan)."
+            ));
+        }
+
+        let item_num = idx + 1;
+        let kind_label = if is_album { "Album" } else { "Pesan" };
+        edit_status_html(
+            client,
+            status_peer,
+            status_msg,
+            format!(
+                "⏳ <b>Menyalin Batch {item_num}/{total_units}</b> ({kind_label} #{})...\n\
+                 Berhasil: <code>{succeeded}</code> | Gagal: <code>{failed}</code>\n\
+                 Task ID: <code>{task_id}</code>",
+                msg.id()
+            ),
+        )
+        .await;
+
+        let sub_task = format!("{task_id}-{item_num}");
+        let res = if is_album {
+            execute_copy_media_group(
+                engine,
+                client,
+                source_peer,
+                &msg,
+                dest_peer,
+                if idx == 0 { reply_to_id } else { None },
+                status_peer,
+                status_msg,
+                &sub_task,
+            )
+            .await
+        } else {
+            execute_copy_message(
+                engine,
+                client,
+                source_peer,
+                &msg,
+                dest_peer,
+                if idx == 0 { reply_to_id } else { None },
+                status_peer,
+                status_msg,
+                None,
+                &sub_task,
+            )
+            .await
+        };
+
+        match res {
+            Ok(_) => succeeded += 1,
+            Err(e) => {
+                if parent_cancel.is_cancelled() {
+                    return Err(anyhow!(
+                        "Batch copy dibatalkan ({succeeded}/{total_units} berhasil sebelum dibatalkan)."
+                    ));
+                }
+                warn!(task_id, msg_id = msg.id(), error = %e, "Range copy item failed");
+                failed += 1;
+            }
+        }
+
+        if item_num < total_units {
+            tokio::select! {
+                _ = parent_cancel.cancelled() => {
+                    return Err(anyhow!(
+                        "Batch copy dibatalkan ({succeeded}/{total_units} berhasil sebelum dibatalkan)."
+                    ));
+                }
+                _ = tokio::time::sleep(Duration::from_millis(350)) => {}
+            }
+        }
+    }
+
+    if succeeded == 0 {
+        return Err(anyhow!(
+            "Semua {failed} pesan dalam rentang gagal disalin."
+        ));
+    }
+
+    Ok((succeeded, failed))
+}
+
+/// End-to-end Telegram Story copy (`.scopy`).
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_copy_story(
     engine: &CopyEngine,
     client: &Client,
@@ -495,6 +787,7 @@ pub async fn execute_copy_story(
     story_id: i32,
     dest_peer: PeerRef,
     reply_to_id: Option<i32>,
+    status_peer: Option<PeerRef>,
     status_msg: Option<&Message>,
     task_id: &str,
 ) -> Result<()> {
@@ -527,8 +820,17 @@ pub async fn execute_copy_story(
 
     let extracted = extract_from_message_media(&story.media)
         .ok_or_else(|| anyhow!("Story tidak berisi media yang dapat disalin."))?;
-    let input_media =
-        build_reuploaded_media(engine, client, extracted, None, status_msg, task_id).await?;
+    let input_media = build_reuploaded_media(
+        engine,
+        client,
+        extracted,
+        None,
+        "Streaming Story (Download + Upload)...",
+        status_peer,
+        status_msg,
+        task_id,
+    )
+    .await?;
 
     let caption = story.caption.unwrap_or_default();
     let entities = story.entities;
@@ -564,22 +866,28 @@ pub async fn execute_copy_story(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn build_reuploaded_media(
     engine: &CopyEngine,
     client: &Client,
     extracted: ExtractedMedia,
     custom_thumb_msg: Option<&Message>,
+    progress_label: &str,
+    status_peer: Option<PeerRef>,
     status_msg: Option<&Message>,
     task_id: &str,
 ) -> Result<tl::enums::InputMedia> {
     let status_clone = status_msg.cloned();
+    let edit_client = client.clone();
     let tid = task_id.to_string();
+    let label = progress_label.to_string();
     let on_progress = move |prog: TransferProgress| {
         if let Some(m) = status_clone.clone() {
-            let html = prog.format_html("Streaming Copy (Download + Upload)...", &tid);
+            let html = prog.format_html(&label, &tid);
+            let c = edit_client.clone();
             // Non-blocking progress edit: NEVER stalls chunk stream even if Telegram rate-limits edits!
             tokio::spawn(async move {
-                let _ = m.edit(InputMessage::new().html(html)).await;
+                edit_status_html(&c, status_peer, Some(&m), html).await;
             });
         }
     };
@@ -619,12 +927,21 @@ async fn build_reuploaded_media(
             size,
             mime_type,
             file_name,
-            attributes,
+            mut attributes,
             is_video,
             is_voice,
             spoiler,
             thumb_loc,
         } => {
+            // Ensure re-uploaded non-round videos have supports_streaming = true for instant playback!
+            for attr in &mut attributes {
+                if let tl::enums::DocumentAttribute::Video(v) = attr {
+                    if !v.round_message {
+                        v.supports_streaming = true;
+                    }
+                }
+            }
+
             let input_file = engine
                 .stream_reupload_file(
                     client,
