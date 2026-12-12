@@ -754,7 +754,7 @@ pub fn is_known_command(name: &str) -> bool {
         "copy" | "copyme" | "mcopy" | "scopy" | "send" | "sendme" | "cancelcopy"
         | "startvc" | "stopvc" | "vctitle" | "judulos" | "joinvc" | "naik" | "gbut" | "runyek" | "leavevc" | "turun" | "end"
         | "gcast" | "gikes" | "cancelgcast" | "addbl" | "delbl" | "listbl"
-        | "del" | "purge" | "pin" | "unpin" | "kick" | "ban" | "unban" | "mute" | "unmute" | "zombies" | "join" | "leave" | "kickme"
+        | "del" | "purge" | "pin" | "unpin" | "kick" | "ban" | "unban" | "mute" | "unmute" | "gban" | "ungban" | "listgban" | "gbanlist" | "zombies" | "join" | "leave" | "kickme"
         | "afk" | "unafk" | "pmpermit" | "ok" | "approve" | "no" | "disapprove"
         | "pmwlcm" | "setpmwlcm" | "wlcm" | "setwlcm"
         | "save" | "addnote" | "get" | "sget" | "notes" | "clear" | "delnote" | "delallnote" | "filter" | "filters" | "stop" | "addsudo" | "delsudo" | "listsudo"
@@ -778,7 +778,8 @@ pub fn command_plugin_category(cmd: &str) -> &'static str {
         | "leavevc" | "turun" | "end" => "Voice Chat",
         "gcast" | "gikes" | "cancelgcast" | "addbl" | "delbl" | "listbl" => "Gcast & Blacklist",
         "del" | "purge" | "pin" | "unpin" | "kick" | "ban" | "unban" | "mute" | "unmute"
-        | "zombies" | "join" | "leave" | "kickme" => "Admin & Moderasi",
+        | "gban" | "ungban" | "listgban" | "gbanlist" | "zombies" | "join" | "leave"
+        | "kickme" => "Admin & Moderasi",
         "afk" | "unafk" | "pmpermit" | "ok" | "approve" | "no" | "disapprove" | "pmwlcm"
         | "setpmwlcm" | "wlcm" | "setwlcm" => "AFK, PM Permit & Welcome",
         "save" | "addnote" | "get" | "sget" | "notes" | "clear" | "delnote" | "delallnote"
@@ -852,6 +853,9 @@ pub async fn dispatch_command(ctx: CommandContext<'_>) {
         "unban" => admin::cmd_unban(&ctx).await,
         "mute" => admin::cmd_mute(&ctx).await,
         "unmute" => admin::cmd_unmute(&ctx).await,
+        "gban" => admin::cmd_gban(&ctx).await,
+        "ungban" => admin::cmd_ungban(&ctx).await,
+        "listgban" | "gbanlist" => admin::cmd_listgban(&ctx).await,
         "zombies" => admin::cmd_zombies(&ctx).await,
         "join" => admin::cmd_join(&ctx).await,
         "leave" | "kickme" => admin::cmd_leave(&ctx).await,

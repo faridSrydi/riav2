@@ -271,6 +271,97 @@ impl BotManager {
                     .await;
             }
 
+            "status" | "profile" | "profil" => {
+                let incoming_msg_id = msg.get("message_id").and_then(|v| v.as_i64());
+                let last_name = msg
+                    .pointer("/from/last_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let full_name = if last_name.is_empty() {
+                    first_name.trim().to_string()
+                } else if first_name.trim().is_empty() {
+                    last_name.to_string()
+                } else {
+                    format!("{} {}", first_name.trim(), last_name)
+                };
+                let safe_name = if full_name.is_empty() {
+                    user_id.to_string()
+                } else {
+                    escape_html(&full_name)
+                };
+
+                let role_status = if user_id == self.config.owner_id {
+                    "<code>Founder</code>"
+                } else if self.config.is_admin(user_id) || self.db.is_registered_seller(user_id).await {
+                    "<code>Admin</code>"
+                } else {
+                    "<code>User</code>"
+                };
+
+                let exp_opt = self.db.get_date_end(user_id).await.ok().flatten();
+                let habis = exp_opt
+                    .map(|dt| dt.with_timezone(&Jakarta).format("%d-%B-%Y").to_string())
+                    .unwrap_or_else(|| "None".to_string());
+
+                let has_ubot = self.db.get_ubot(user_id).await.ok().flatten().is_some();
+                let has_active_sub = exp_opt.is_some_and(|dt| dt > Utc::now());
+                let plan_str = if has_ubot || has_active_sub || self.config.is_admin(user_id) {
+                    let raw_plan = self
+                        .db
+                        .get_plan(user_id)
+                        .await
+                        .unwrap_or_else(|_| "join".to_string());
+                    if cilik_db::is_pro_plan(&raw_plan) {
+                        "RiaaPro".to_string()
+                    } else {
+                        "Ria".to_string()
+                    }
+                } else {
+                    "None".to_string()
+                };
+
+                let raw_prefs = if self.clients.is_online(user_id) {
+                    self.clients.get_prefixes(user_id)
+                } else {
+                    self.db
+                        .get_prefixes(user_id)
+                        .await
+                        .unwrap_or_else(|_| vec![".".into()])
+                };
+                let prefix_disp = escape_html(&cilik_plugins::command::format_prefixes_display(&raw_prefs));
+                let ubot_status = if self.clients.is_online(user_id) {
+                    "Running"
+                } else {
+                    "Stopped"
+                };
+
+                let clean_bot = self.config.username_bot.trim().trim_start_matches('@');
+                let bot_uname = if clean_bot.is_empty() {
+                    "Riaa_userbot"
+                } else {
+                    clean_bot
+                };
+
+                let status_html = format!(
+                    "<a href=\"https://t.me/{bot_uname}\"><b>Riaa Ubot</b></a>\n\n\
+                     • Ubot Status: {ubot_status} | {role_status}\n\
+                     • Plan: <b><i>{}</i></b>\n\
+                     • Name: <a href=\"tg://openmessage?user_id={user_id}\">{safe_name}</a>\n\
+                     • Prefixes: <code>{prefix_disp}</code>\n\
+                     • Expired on: {habis}",
+                    escape_html(&plan_str)
+                );
+                let markup = json!({
+                    "inline_keyboard": [[
+                        { "text": "Close", "callback_data": format!("close {user_id}") }
+                    ]]
+                });
+                let _ = self
+                    .send_html_reply_with_markup(chat_id, incoming_msg_id, &status_html, Some(markup))
+                    .await;
+            }
+
             "owner" => {
                 if user_id != self.config.owner_id {
                     let _ = self
@@ -2316,6 +2407,19 @@ impl BotManager {
         // 5. v1-Parity Help Pagination, Sub-menus, Ignore & Close buttons!
         if data == "ignore" {
             self.answer_callback(cb_id, "📍 Posisi menu", false).await;
+            return;
+        }
+
+        if data == "0_cls" {
+            self.answer_callback(cb_id, "", false).await;
+            if let EditTarget::Chat { chat_id: cid, message_id: mid } = &target {
+                let _ = self
+                    .http
+                    .post(self.api_url("deleteMessage"))
+                    .json(&json!({"chat_id": cid, "message_id": mid}))
+                    .send()
+                    .await;
+            }
             return;
         }
 

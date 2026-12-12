@@ -137,6 +137,22 @@ pub const HELP_MODULES: &[HelpModule] = &[
             Silakan pilih game di bawah ini untuk melihat cara bermain:",
     },
     HelpModule {
+        slug: "global",
+        title: "Global",
+        body_html: "Document for <b>Global:</b>\n\n\
+            <b>Global Banned:</b>\n\
+            <i>Fitur ini berfungsi untuk memblokir atau membanned user secara global di seluruh grup/channel yang di mana kamu memiliki izin admin.</i>\n\n\
+            <b>ᴄᴏᴍᴍᴀɴᴅ:</b>\n\
+            • <code>.gban</code> {id/username/reply}\n\
+            • Untuk banned user dari semua group chats.\n\n\
+            <b>ᴄᴏᴍᴍᴀɴᴅ:</b>\n\
+            • <code>.ungban</code> {id/username/reply}\n\
+            • Untuk unbanned user dari semua group chats.\n\n\
+            <b>ᴄᴏᴍᴍᴀɴᴅ:</b>\n\
+            • <code>.listgban</code>\n\
+            • Untuk melihat list user yang Terbanned.",
+    },
+    HelpModule {
         slug: "info",
         title: "Info",
         body_html: "Document for <b>Info:</b>\n\n\

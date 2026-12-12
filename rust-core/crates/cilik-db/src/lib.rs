@@ -527,7 +527,52 @@ impl AppDatabase {
         Ok(extract_i64_array(found.as_ref(), "gbl"))
     }
 
-    /// Best-effort copy of a user's saved settings (prefixes, gcast blacklist, notes, filters, emotes, vars)
+    // ==================== GLOBAL BAN (`ubot.gban`) & SELLER ROLE CHECK ====================
+
+    pub async fn get_gban_users(&self, owner_uid: i64) -> Result<Vec<i64>> {
+        let coll: Collection<Document> = self.db_ubot().collection("gban");
+        let found = coll.find_one(doc! { "user_id": owner_uid }).await?;
+        Ok(extract_i64_array(found.as_ref(), "gbnid"))
+    }
+
+    pub async fn add_gban_user(&self, owner_uid: i64, target_uid: i64) -> Result<()> {
+        let coll: Collection<Document> = self.db_ubot().collection("gban");
+        coll.update_one(
+            doc! { "user_id": owner_uid },
+            doc! { "$addToSet": { "gbnid": target_uid } },
+        )
+        .upsert(true)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn remove_gban_user(&self, owner_uid: i64, target_uid: i64) -> Result<()> {
+        let coll: Collection<Document> = self.db_ubot().collection("gban");
+        coll.update_one(
+            doc! { "user_id": owner_uid },
+            doc! { "$pull": { "gbnid": target_uid } },
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Returns `true` if `user_id` is an active v2 Seller (`bot.sellers`) or legacy v1 reseller (`bot.seller`).
+    pub async fn is_registered_seller(&self, user_id: i64) -> bool {
+        if let Ok(Some(s)) = self.get_seller_by_telegram_id(user_id).await {
+            if !s.status.eq_ignore_ascii_case("Suspended") {
+                return true;
+            }
+        }
+        let legacy_coll: Collection<Document> = self.db_bot().collection("seller");
+        if let Ok(Some(d)) = legacy_coll.find_one(doc! { "seles": "seles" }).await {
+            if extract_i64_array(Some(&d), "reseller").contains(&user_id) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Best-effort copy of a user's saved settings (prefixes, gcast blacklist, gban list, notes, filters, emotes, vars)
     /// when transferring remaining subscription time from a banned/old Telegram account to a new account.
     pub async fn copy_user_settings(&self, old_uid: i64, new_uid: i64) -> Result<()> {
         if old_uid == new_uid {
@@ -545,6 +590,18 @@ impl AppDatabase {
                 .update_one(
                     doc! { "user_id": new_uid },
                     doc! { "$addToSet": { "gbl": { "$each": gbl } } },
+                )
+                .upsert(true)
+                .await;
+        }
+        // 2b. Copy gban list
+        let gbn = self.get_gban_users(old_uid).await.unwrap_or_default();
+        if !gbn.is_empty() {
+            let gb_coll: Collection<Document> = self.db_ubot().collection("gban");
+            let _ = gb_coll
+                .update_one(
+                    doc! { "user_id": new_uid },
+                    doc! { "$addToSet": { "gbnid": { "$each": gbn } } },
                 )
                 .upsert(true)
                 .await;
