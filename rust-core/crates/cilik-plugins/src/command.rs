@@ -20,11 +20,12 @@ pub fn format_prefixes_display(prefixes: &[String]) -> String {
 }
 
 /// Validate and normalize user-provided prefix tokens.
-/// Supports `none` / `no` / `kosong` / `off` (stored as `""` for non-prefix mode)
-/// and up to 5 symbol prefixes (1–2 non-alphanumeric characters each, e.g. `. - ! ^ /`).
+/// Supports `none` / `no` / `kosong` / `off` (stored as `""` for non-prefix mode),
+/// 1–2 ASCII symbol characters (e.g. `. - ! ^ /`), and standard or Telegram Premium emojis
+/// (including multi-codepoint VS16, skin-tone, and ZWJ emoji clusters like `⚡️`, `👑`, `❤️‍🔥`).
 pub fn parse_and_validate_prefixes(tokens: &[&str]) -> Result<Vec<String>, &'static str> {
     if tokens.is_empty() || tokens.len() > 5 {
-        return Err("Berikan 1 sampai 5 prefix (contoh: <code>. - ! ^</code> atau <code>none</code>).");
+        return Err("Berikan 1 sampai 5 prefix (contoh: <code>. - ! ^</code>, emoji <code>👑</code>, atau <code>none</code>).");
     }
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
     for raw in tokens {
@@ -37,9 +38,15 @@ pub fn parse_and_validate_prefixes(tokens: &[&str]) -> Result<Vec<String>, &'sta
             String::new()
         } else {
             let char_count = p.chars().count();
-            if char_count == 0 || char_count > 2 || p.chars().all(|c| c.is_alphanumeric()) {
+            let has_non_ascii = p.chars().any(|c| !c.is_ascii());
+            let max_chars = if has_non_ascii { 16 } else { 2 };
+            if char_count == 0
+                || char_count > max_chars
+                || p.chars().any(char::is_whitespace)
+                || p.chars().all(|c| c.is_alphanumeric())
+            {
                 return Err(
-                    "Setiap prefix harus berupa 1–2 karakter simbol (contoh: <code>. - ! ^ /</code>) atau <code>none</code> untuk tanpa prefix.",
+                    "Setiap prefix harus berupa 1–2 simbol (contoh: <code>. - ! ^ /</code>), emoji / emoji premium (contoh: <code>👑 ⚡️</code>), atau <code>none</code> untuk tanpa prefix.",
                 );
             }
             p.to_string()
@@ -49,6 +56,52 @@ pub fn parse_and_validate_prefixes(tokens: &[&str]) -> Result<Vec<String>, &'sta
         }
     }
     Ok(out)
+}
+
+/// Strip `prefix` from the start of `text`, tolerating Unicode Variation Selectors (`\u{FE0F}` / `\u{FE0E}`)
+/// so emoji prefixes like `⚡️` / `⚡` or `❤️` / `❤` match reliably across Telegram clients & Premium Custom Emojis.
+pub fn strip_prefix_emoji_tolerant<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    if let Some(rest) = text.strip_prefix(prefix) {
+        return Some(rest);
+    }
+    if prefix.is_ascii() {
+        return None;
+    }
+    let is_vs = |c: char| c == '\u{FE0F}' || c == '\u{FE0E}';
+    let mut p_chars = prefix.chars().filter(|&c| !is_vs(c));
+    let mut t_iter = text.char_indices().peekable();
+    let mut matched_any = false;
+
+    for pc in &mut p_chars {
+        while let Some(&(_, tc)) = t_iter.peek() {
+            if is_vs(tc) {
+                t_iter.next();
+            } else {
+                break;
+            }
+        }
+        let (_, tc) = t_iter.next()?;
+        if tc != pc {
+            return None;
+        }
+        matched_any = true;
+    }
+
+    if !matched_any {
+        return None;
+    }
+
+    // Consume any trailing variation selector attached to the matched emoji prefix
+    while let Some(&(_, tc)) = t_iter.peek() {
+        if is_vs(tc) {
+            t_iter.next();
+        } else {
+            break;
+        }
+    }
+
+    let end_byte = t_iter.peek().map(|&(idx, _)| idx).unwrap_or(text.len());
+    Some(&text[end_byte..])
 }
 
 /// Match `text` against a user's configured prefix list (replaces v1's `anjay` filter).
@@ -61,16 +114,16 @@ pub fn parse_command(text: &str, prefixes: &[String], my_username: Option<&str>)
 
     let mut allow_no_prefix = false;
 
-    // 1. Try explicit symbol prefixes first
+    // 1. Try explicit symbol / emoji prefixes first
     for prefix in prefixes {
         if prefix.is_empty() {
             allow_no_prefix = true;
             continue;
         }
-        if !trimmed.starts_with(prefix.as_str()) {
+        let Some(after_prefix) = strip_prefix_emoji_tolerant(trimmed, prefix.as_str()) else {
             continue;
-        }
-        let rest = trimmed[prefix.len()..].trim_start();
+        };
+        let rest = after_prefix.trim_start();
         if rest.is_empty() {
             continue;
         }
@@ -175,5 +228,26 @@ mod tests {
         assert_eq!(prefs, vec!["".to_string(), ".".to_string()]);
         assert_eq!(format_prefixes_display(&prefs), "None .");
         assert!(parse_and_validate_prefixes(&["abc"]).is_err());
+    }
+
+    #[test]
+    fn supports_standard_and_zwj_emoji_prefixes_with_vs16_tolerance() {
+        let prefs = parse_and_validate_prefixes(&["👑", "❤️‍🔥", "⚡️"])
+            .expect("valid emoji prefixes");
+        assert_eq!(prefs, vec!["👑", "❤️‍🔥", "⚡️"]);
+
+        let c1 = parse_command("👑ping", &prefs, None).expect("crown ping");
+        assert_eq!(c1.prefix, "👑");
+        assert_eq!(c1.name, "ping");
+
+        let c2 = parse_command("❤️‍🔥 save promo halo", &prefs, None).expect("zwj save");
+        assert_eq!(c2.prefix, "❤️‍🔥");
+        assert_eq!(c2.name, "save");
+        assert_eq!(c2.args, vec!["promo", "halo"]);
+
+        // Stored as `⚡️` (with U+FE0F), typed as `⚡ping` (without U+FE0F)
+        let c3 = parse_command("⚡ping", &prefs, None).expect("vs16 tolerant ping");
+        assert_eq!(c3.prefix, "⚡️");
+        assert_eq!(c3.name, "ping");
     }
 }

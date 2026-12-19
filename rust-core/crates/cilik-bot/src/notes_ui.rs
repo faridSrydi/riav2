@@ -1280,7 +1280,7 @@ impl BotManager {
             NoteEditorState::AwaitNewPrefix => {
                 let Some(raw) = text_opt else {
                     let _ = self
-                        .send_html(chat_id, "⚠️ Kirim simbol prefix (contoh: <code>. - ! ^</code> atau <code>none</code>).")
+                        .send_html(chat_id, "⚠️ Kirim simbol/emoji prefix (contoh: <code>. - ! ^</code>, emoji <code>👑</code>, atau <code>none</code>).")
                         .await;
                     return true;
                 };
@@ -1510,7 +1510,7 @@ impl BotManager {
                 self.answer_callback(cb_id, "", false).await;
                 self.edit_target_html(
                     target,
-                    "⌨️ <b>Ubah Prefix</b>\n\nKirim simbol prefix baru dipisahkan spasi (maks 5, contoh: <code>. - ! ^</code>) atau kirim <code>none</code> untuk tanpa prefix.\nKetik <code>/cancel</code> untuk batal.",
+                    "⌨️ <b>Ubah Prefix</b>\n\nKirim simbol atau emoji / emoji premium baru dipisahkan spasi (maks 5, contoh: <code>. - ! ^</code> atau <code>👑 ⚡️</code>) atau kirim <code>none</code> untuk tanpa prefix.\nKetik <code>/cancel</code> untuk batal.",
                     Some(markup),
                 )
                 .await;
@@ -2023,7 +2023,7 @@ fn parse_editor_message_to_entry(msg: &Value) -> Option<NoteEntry> {
         return None;
     }
 
-    let reconstructed = reconstruct_buttonurl_entities(raw_text, msg.get(entities_key));
+    let reconstructed = reconstruct_bot_api_entities_to_html(raw_text, msg.get(entities_key));
     let (body, mut buttons) = extract_note_buttons(&reconstructed);
 
     // If user forwarded a message with an existing inline_keyboard, import URL buttons automatically
@@ -2064,50 +2064,95 @@ fn parse_editor_message_to_entry(msg: &Value) -> Option<NoteEntry> {
     })
 }
 
-/// If Telegram converted `[Label](buttonurl:...)` into a `text_link` entity, convert it back
-/// so `extract_note_buttons` parses it cleanly.
-fn reconstruct_buttonurl_entities(raw: &str, entities_val: Option<&Value>) -> String {
+/// Convert Bot API `entities` / `caption_entities` (`custom_emoji`, `bold`, `italic`, `underline`,
+/// `strikethrough`, `spoiler`, `code`, `pre`, `blockquote`, `expandable_blockquote`, `text_link`,
+/// `text_mention`) into properly nested Telegram HTML while converting `buttonurl:` links back into
+/// `[Label](buttonurl:...)` so `extract_note_buttons` parses them cleanly.
+fn reconstruct_bot_api_entities_to_html(raw: &str, entities_val: Option<&Value>) -> String {
+    use cilik_plugins::plugins::{serialize_utf16_spans_to_html, HtmlEntitySpan};
+
     let Some(entities) = entities_val.and_then(|v| v.as_array()) else {
         return raw.to_string();
     };
-    let mut link_spans: Vec<(usize, usize, String)> = Vec::new();
+    let mut spans: Vec<HtmlEntitySpan> = Vec::new();
     for ent in entities {
-        if ent.get("type").and_then(|v| v.as_str()) != Some("text_link") {
-            continue;
-        }
-        let Some(url) = ent.get("url").and_then(|v| v.as_str()) else {
+        let Some(kind) = ent.get("type").and_then(|v| v.as_str()) else {
             continue;
         };
-        if !url.get(..10).map(|p| p.eq_ignore_ascii_case("buttonurl:")).unwrap_or(false) {
-            continue;
-        }
         let offset = ent.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let len = ent.get("length").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        if len > 0 {
-            link_spans.push((offset, offset + len, url.to_string()));
-        }
-    }
-    if link_spans.is_empty() {
-        return raw.to_string();
-    }
-    // Telegram entity offsets are in UTF-16 code units.
-    let utf16: Vec<u16> = raw.encode_utf16().collect();
-    link_spans.sort_by_key(|(s, _, _)| *s);
-    let mut out = String::with_capacity(raw.len() + 64);
-    let mut cursor = 0usize;
-    for (start, end, url) in link_spans {
-        if start < cursor || end > utf16.len() {
+        if len == 0 {
             continue;
         }
-        out.push_str(&String::from_utf16_lossy(&utf16[cursor..start]));
-        let label = String::from_utf16_lossy(&utf16[start..end]);
-        out.push_str(&format!("[{label}]({url})"));
-        cursor = end;
+        let (prio, open, close): (u8, String, String) = match kind {
+            "custom_emoji" => {
+                let Some(id_str) = ent.get("custom_emoji_id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if id_str.trim().is_empty() || !id_str.trim().chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                (
+                    90,
+                    format!("<tg-emoji emoji-id=\"{}\">", id_str.trim()),
+                    "</tg-emoji>".to_string(),
+                )
+            }
+            "bold" => (20, "<b>".into(), "</b>".into()),
+            "italic" => (25, "<i>".into(), "</i>".into()),
+            "underline" => (30, "<u>".into(), "</u>".into()),
+            "strikethrough" => (35, "<s>".into(), "</s>".into()),
+            "spoiler" => (40, "<tg-spoiler>".into(), "</tg-spoiler>".into()),
+            "code" => (70, "<code>".into(), "</code>".into()),
+            "pre" => {
+                let lang = ent
+                    .get("language")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if lang.is_empty() {
+                    (65, "<pre>".into(), "</pre>".into())
+                } else {
+                    (
+                        65,
+                        format!("<pre><code class=\"language-{}\">", escape_html(lang)),
+                        "</code></pre>".into(),
+                    )
+                }
+            }
+            "blockquote" => (10, "<blockquote>".into(), "</blockquote>".into()),
+            "expandable_blockquote" => (10, "<blockquote expandable>".into(), "</blockquote>".into()),
+            "text_link" => {
+                let Some(url) = ent.get("url").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if url
+                    .get(..10)
+                    .map(|p| p.eq_ignore_ascii_case("buttonurl:"))
+                    .unwrap_or(false)
+                {
+                    (85, "[".into(), format!("]({url})"))
+                } else {
+                    (50, format!("<a href=\"{}\">", escape_html(url)), "</a>".into())
+                }
+            }
+            "text_mention" => {
+                let Some(uid) = ent.pointer("/user/id").and_then(|v| v.as_i64()) else {
+                    continue;
+                };
+                (50, format!("<a href=\"tg://user?id={uid}\">"), "</a>".into())
+            }
+            _ => continue,
+        };
+        spans.push(HtmlEntitySpan {
+            start: offset,
+            end: offset + len,
+            priority: prio,
+            open_tag: open,
+            close_tag: close,
+        });
     }
-    if cursor < utf16.len() {
-        out.push_str(&String::from_utf16_lossy(&utf16[cursor..]));
-    }
-    out
+    serialize_utf16_spans_to_html(raw, spans)
 }
 
 /// Extract `(media_type, file_id)` from a Bot API `message` JSON object.

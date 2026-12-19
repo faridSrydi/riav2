@@ -129,31 +129,15 @@ impl<'a> CommandContext<'a> {
     pub async fn reply_html(&self, html: impl AsRef<str>) {
         let html_str = html.as_ref();
         if let Some(peer_ref) = self.current_peer_ref().await {
-            if self
-                .client
-                .send_message(
-                    peer_ref,
-                    InputMessage::new().html(html_str).reply_to(Some(self.msg.id())),
-                )
+            if send_html_to_peer(self.client, peer_ref, html_str, Some(self.msg.id()))
                 .await
-                .is_ok()
+                .is_some()
             {
                 return;
             }
-            // Retry without reply_to (e.g. channel posts or deleted parent) and then plain-text fallback
-            if self
-                .client
-                .send_message(peer_ref, InputMessage::new().html(html_str))
+            if send_html_to_peer(self.client, peer_ref, html_str, None)
                 .await
-                .is_ok()
-            {
-                return;
-            }
-            if self
-                .client
-                .send_message(peer_ref, InputMessage::new().text(html_str))
-                .await
-                .is_ok()
+                .is_some()
             {
                 return;
             }
@@ -163,33 +147,31 @@ impl<'a> CommandContext<'a> {
                 id: PeerId::self_user(),
                 auth: PeerAuth::default(),
             };
-            if self
-                .client
-                .send_message(
-                    self_ref,
-                    InputMessage::new().html(html_str).reply_to(Some(self.msg.id())),
-                )
+            if send_html_to_peer(self.client, self_ref, html_str, Some(self.msg.id()))
                 .await
-                .is_ok()
+                .is_some()
             {
                 return;
             }
-            if self
-                .client
-                .send_message(self_ref, InputMessage::new().html(html_str))
+            if send_html_to_peer(self.client, self_ref, html_str, None)
                 .await
-                .is_ok()
+                .is_some()
             {
                 return;
             }
         }
+        let primary = input_message_from_html(html_str);
+        if self.msg.reply(primary).await.is_ok() {
+            return;
+        }
+        let stripped = strip_custom_emoji_tags(html_str);
         if self
             .msg
-            .reply(InputMessage::new().html(html_str))
+            .reply(InputMessage::new().html(&stripped))
             .await
             .is_err()
         {
-            if let Err(e) = self.msg.reply(InputMessage::new().text(html_str)).await {
+            if let Err(e) = self.msg.reply(InputMessage::new().text(&stripped)).await {
                 tracing::warn!(
                     user_id = self.user_id,
                     peer_id = ?self.msg.peer_id(),
@@ -203,26 +185,85 @@ impl<'a> CommandContext<'a> {
     pub async fn edit_or_reply_html(&self, html: impl AsRef<str>) {
         let html_str = html.as_ref();
         if self.msg.outgoing() {
+            let has_ce = html_has_custom_emoji(html_str);
             if let Some(peer_ref) = self.current_peer_ref().await {
                 if self
                     .client
-                    .edit_message(peer_ref, self.msg.id(), InputMessage::new().html(html_str))
+                    .edit_message(peer_ref, self.msg.id(), input_message_from_html(html_str))
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+                if has_ce {
+                    let stripped = strip_custom_emoji_tags(html_str);
+                    if self
+                        .client
+                        .edit_message(peer_ref, self.msg.id(), InputMessage::new().html(&stripped))
+                        .await
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+            }
+            if self
+                .msg
+                .edit(input_message_from_html(html_str))
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            if has_ce {
+                let stripped = strip_custom_emoji_tags(html_str);
+                if self
+                    .msg
+                    .edit(InputMessage::new().html(&stripped))
                     .await
                     .is_ok()
                 {
                     return;
                 }
             }
-            if self
-                .msg
-                .edit(InputMessage::new().html(html_str))
-                .await
-                .is_ok()
-            {
-                return;
-            }
         }
         self.reply_html(html_str).await;
+    }
+
+    /// Return the byte offset inside `self.msg.text()` where the arguments after `skip_tokens`
+    /// whitespace-separated argument tokens begin (preserving exact UTF-16 alignment for entities
+    /// and preserving newlines inside the remaining body).
+    pub fn args_byte_offset(&self, skip_tokens: usize) -> Option<usize> {
+        let text = self.msg.text();
+        let trimmed = text.trim_start();
+
+        let after_prefix = if self.cmd.prefix.is_empty() {
+            trimmed
+        } else {
+            crate::command::strip_prefix_emoji_tolerant(trimmed, &self.cmd.prefix)?
+        };
+        let after_prefix_ws = after_prefix.trim_start();
+        let cmd_token_len = after_prefix_ws
+            .find(char::is_whitespace)
+            .unwrap_or(after_prefix_ws.len());
+        let mut cursor = &after_prefix_ws[cmd_token_len..];
+
+        for _ in 0..skip_tokens {
+            cursor = cursor.trim_start();
+            if cursor.is_empty() {
+                return None;
+            }
+            let tok_len = cursor.find(char::is_whitespace).unwrap_or(cursor.len());
+            cursor = &cursor[tok_len..];
+        }
+
+        cursor = cursor.trim_start();
+        if cursor.is_empty() {
+            return None;
+        }
+        let base_ptr = text.as_ptr() as usize;
+        let cur_ptr = cursor.as_ptr() as usize;
+        Some(cur_ptr.saturating_sub(base_ptr))
     }
 
     /// Enforce RiaaPro tier gating using O(1) RAM cache (replaces Ria's `@checkplan`).
@@ -334,6 +375,429 @@ impl<'a> CommandContext<'a> {
             .client_cancel_token(self.user_id)
             .unwrap_or_default()
     }
+}
+
+/// Returns `true` if `html` contains a Telegram `<tg-emoji ...>` or legacy `<emoji id=...>` tag.
+pub fn html_has_custom_emoji(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    lower.contains("<tg-emoji") || lower.contains("<emoji ")
+}
+
+/// Normalize legacy Pyrogram `<emoji id=123>🔥</emoji>` tags and single-quoted `<tg-emoji emoji-id='123'>`
+/// into standard Telegram HTML `<tg-emoji emoji-id="123">🔥</tg-emoji>`.
+pub fn normalize_custom_emoji_tags(html: &str) -> String {
+    if !html_has_custom_emoji(html) {
+        return html.to_string();
+    }
+    let mut out = String::with_capacity(html.len() + 32);
+    let mut rest = html;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        let after_lt = &rest[lt..];
+        let Some(gt) = after_lt.find('>') else {
+            out.push_str(after_lt);
+            return out;
+        };
+        let tag = &after_lt[..=gt];
+        let tag_lower = tag.to_ascii_lowercase();
+
+        if tag_lower.starts_with("<emoji ") {
+            if let Some(doc_id) = extract_numeric_attr(tag, "id") {
+                out.push_str(&format!("<tg-emoji emoji-id=\"{doc_id}\">"));
+                rest = &after_lt[gt + 1..];
+                continue;
+            }
+        } else if tag_lower == "</emoji>" {
+            out.push_str("</tg-emoji>");
+            rest = &after_lt[gt + 1..];
+            continue;
+        } else if tag_lower.starts_with("<tg-emoji") {
+            if let Some(doc_id) = extract_numeric_attr(tag, "emoji-id")
+                .or_else(|| extract_numeric_attr(tag, "id"))
+            {
+                out.push_str(&format!("<tg-emoji emoji-id=\"{doc_id}\">"));
+                rest = &after_lt[gt + 1..];
+                continue;
+            }
+        }
+
+        out.push_str(tag);
+        rest = &after_lt[gt + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Strip `<tg-emoji ...>` / `</tg-emoji>` / `<emoji ...>` / `</emoji>` wrapper tags while keeping
+/// the inner fallback emoji and all other HTML formatting tags (`<b>`, `<i>`, `<code>`, `<a>`, etc.).
+pub fn strip_custom_emoji_tags(html: &str) -> String {
+    if !html_has_custom_emoji(html) {
+        return html.to_string();
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        let after_lt = &rest[lt..];
+        let Some(gt) = after_lt.find('>') else {
+            out.push_str(after_lt);
+            return out;
+        };
+        let tag = &after_lt[..=gt];
+        let tag_lower = tag.to_ascii_lowercase();
+        if tag_lower.starts_with("<tg-emoji")
+            || tag_lower == "</tg-emoji>"
+            || tag_lower.starts_with("<emoji ")
+            || tag_lower == "</emoji>"
+        {
+            rest = &after_lt[gt + 1..];
+            continue;
+        }
+        out.push_str(tag);
+        rest = &after_lt[gt + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_numeric_attr(tag: &str, attr_name: &str) -> Option<i64> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = format!("{attr_name}=");
+    let pos = lower.find(&needle)?;
+    let val_slice = tag[pos + needle.len()..].trim_start();
+    let digits: String = val_slice
+        .trim_start_matches('"')
+        .trim_start_matches('\'')
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<i64>().ok()
+    }
+}
+
+/// Parse Telegram HTML into `(plain_text, TL MessageEntity list)` WITH full support for
+/// `<tg-emoji emoji-id="...">` and legacy `<emoji id=...>`, which `grammers-client` v0.12's
+/// built-in `InputMessage::html()` drops.
+pub fn parse_html_with_custom_emoji(
+    html: &str,
+) -> (String, Vec<grammers_tl_types::enums::MessageEntity>) {
+    use grammers_tl_types as tl;
+
+    const EMOJI_SCHEME: &str = "tg://cilik-emoji?id=";
+    let normalized = normalize_custom_emoji_tags(html);
+
+    let mut rewritten = String::with_capacity(normalized.len() + 32);
+    let mut rest = normalized.as_str();
+    while let Some(lt) = rest.find('<') {
+        rewritten.push_str(&rest[..lt]);
+        let after_lt = &rest[lt..];
+        let Some(gt) = after_lt.find('>') else {
+            rewritten.push_str(after_lt);
+            rest = "";
+            break;
+        };
+        let tag = &after_lt[..=gt];
+        let tag_lower = tag.to_ascii_lowercase();
+        if tag_lower.starts_with("<tg-emoji") {
+            if let Some(doc_id) = extract_numeric_attr(tag, "emoji-id") {
+                let after_open = &after_lt[gt + 1..];
+                let after_open_lower = after_open.to_ascii_lowercase();
+                if let Some(close_pos) = after_open_lower.find("</tg-emoji>") {
+                    let inner = &after_open[..close_pos];
+                    rewritten.push_str(&format!("<a href=\"{EMOJI_SCHEME}{doc_id}\">{inner}</a>"));
+                    rest = &after_open[close_pos + "</tg-emoji>".len()..];
+                    continue;
+                }
+            }
+        }
+        rewritten.push_str(tag);
+        rest = &after_lt[gt + 1..];
+    }
+    rewritten.push_str(rest);
+
+    let (plain, mut entities) = grammers_client::parsers::parse_html_message(&rewritten);
+    for ent in &mut entities {
+        if let tl::enums::MessageEntity::TextUrl(u) = ent {
+            if let Some(id_str) = u.url.strip_prefix(EMOJI_SCHEME) {
+                if let Ok(doc_id) = id_str.parse::<i64>() {
+                    *ent = tl::enums::MessageEntity::CustomEmoji(
+                        tl::types::MessageEntityCustomEmoji {
+                            offset: u.offset,
+                            length: u.length,
+                            document_id: doc_id,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    (plain, entities)
+}
+
+/// Build an `InputMessage` from Telegram HTML, automatically upgrading `<tg-emoji>` / `<emoji id=...>`
+/// tags into real MTProto `MessageEntityCustomEmoji` entities.
+pub fn input_message_from_html(html: &str) -> InputMessage {
+    if !html_has_custom_emoji(html) {
+        return InputMessage::new().html(html);
+    }
+    let (plain, entities) = parse_html_with_custom_emoji(html);
+    InputMessage::new().text(plain).fmt_entities(entities)
+}
+
+/// Send Telegram HTML (including Premium `<tg-emoji>` entities) to `peer_ref` with automatic
+/// fallback for non-Premium accounts (`strip_custom_emoji_tags` -> plain text).
+pub async fn send_html_to_peer(
+    client: &Client,
+    peer_ref: PeerRef,
+    html: &str,
+    reply_to: Option<i32>,
+) -> Option<Message> {
+    let has_ce = html_has_custom_emoji(html);
+    let mut primary = input_message_from_html(html);
+    if let Some(rid) = reply_to {
+        primary = primary.reply_to(Some(rid));
+    }
+    if let Ok(sent) = client.send_message(peer_ref, primary).await {
+        return Some(sent);
+    }
+    if has_ce {
+        let stripped = strip_custom_emoji_tags(html);
+        let mut fb_html = InputMessage::new().html(&stripped);
+        if let Some(rid) = reply_to {
+            fb_html = fb_html.reply_to(Some(rid));
+        }
+        if let Ok(sent) = client.send_message(peer_ref, fb_html).await {
+            return Some(sent);
+        }
+    }
+    let plain_fb = strip_custom_emoji_tags(html);
+    let mut fb_txt = InputMessage::new().text(&plain_fb);
+    if let Some(rid) = reply_to {
+        fb_txt = fb_txt.reply_to(Some(rid));
+    }
+    client.send_message(peer_ref, fb_txt).await.ok()
+}
+
+/// A UTF-16 entity span used to serialize MTProto or Bot API message entities back into valid nested HTML.
+#[derive(Debug, Clone)]
+pub struct HtmlEntitySpan {
+    pub start: usize,
+    pub end: usize,
+    pub priority: u8,
+    pub open_tag: String,
+    pub close_tag: String,
+}
+
+fn contains_manual_telegram_html_tag(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    const TAGS: &[&str] = &[
+        "<b>", "</b>", "<i>", "</i>", "<u>", "</u>", "<s>", "</s>",
+        "<code>", "</code>", "<pre>", "</pre>", "<a ", "</a>",
+        "<blockquote>", "<blockquote ", "</blockquote>",
+        "<tg-spoiler>", "</tg-spoiler>", "<tg-emoji", "</tg-emoji>", "<emoji ",
+    ];
+    TAGS.iter().any(|t| lower.contains(t))
+}
+
+/// Serialize `text` + UTF-16 `HtmlEntitySpan`s into clean, properly nested Telegram HTML.
+/// Automatically preserves raw `<...>` tags if the user manually wrote Telegram HTML tags,
+/// while escaping stray `<`, `>`, `&` otherwise.
+pub fn serialize_utf16_spans_to_html(text: &str, mut spans: Vec<HtmlEntitySpan>) -> String {
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    let total = utf16.len();
+    spans.retain(|s| s.start < s.end && s.start < total);
+    for s in &mut spans {
+        if s.end > total {
+            s.end = total;
+        }
+    }
+    if spans.is_empty() {
+        return text.to_string();
+    }
+
+    let preserve_raw_html = contains_manual_telegram_html_tag(text);
+    let mut points: Vec<usize> = Vec::with_capacity(spans.len() * 2 + 2);
+    points.push(0);
+    points.push(total);
+    for s in &spans {
+        points.push(s.start);
+        points.push(s.end);
+    }
+    points.sort_unstable();
+    points.dedup();
+
+    let mut out = String::with_capacity(text.len() + spans.len() * 24);
+    let mut stack: Vec<HtmlEntitySpan> = Vec::new();
+
+    for win in points.windows(2) {
+        let pos = win[0];
+        let next_pos = win[1];
+
+        // 1. Close spans ending at `pos` (re-opening inner overlapping spans cleanly)
+        if let Some(deepest_idx) = stack.iter().position(|s| s.end <= pos) {
+            let mut reopen: Vec<HtmlEntitySpan> = Vec::new();
+            while stack.len() > deepest_idx {
+                let top = stack.pop().unwrap();
+                out.push_str(&top.close_tag);
+                if top.end > pos {
+                    reopen.push(top);
+                }
+            }
+            for s in reopen.into_iter().rev() {
+                out.push_str(&s.open_tag);
+                stack.push(s);
+            }
+        }
+
+        // 2. Open spans starting at `pos` (longer/outer first, then lower priority first)
+        let mut starting: Vec<HtmlEntitySpan> = spans
+            .iter()
+            .filter(|s| s.start == pos)
+            .cloned()
+            .collect();
+        starting.sort_by(|a, b| b.end.cmp(&a.end).then_with(|| a.priority.cmp(&b.priority)));
+        for s in starting {
+            out.push_str(&s.open_tag);
+            stack.push(s);
+        }
+
+        // 3. Emit text slice
+        if next_pos > pos {
+            let seg = String::from_utf16_lossy(&utf16[pos..next_pos]);
+            if preserve_raw_html {
+                out.push_str(&seg);
+            } else {
+                out.push_str(&escape_html(&seg));
+            }
+        }
+    }
+
+    while let Some(top) = stack.pop() {
+        out.push_str(&top.close_tag);
+    }
+    out
+}
+
+/// Convert an MTProto message (`text` + `fmt_entities()`) starting at `byte_start` into Telegram HTML,
+/// preserving Premium Custom Emojis (`<tg-emoji emoji-id="...">`), native formatting, and `[Label](buttonurl:...)`.
+pub fn tl_message_to_telegram_html(
+    text: &str,
+    entities: &[grammers_tl_types::enums::MessageEntity],
+    byte_start: usize,
+) -> String {
+    use grammers_tl_types as tl;
+
+    if byte_start >= text.len() {
+        return String::new();
+    }
+    let slice_raw = &text[byte_start..];
+    let lead_ws = slice_raw.len() - slice_raw.trim_start().len();
+    let eff_start = byte_start + lead_ws;
+    let slice = text[eff_start..].trim_end();
+    if slice.is_empty() {
+        return String::new();
+    }
+    if entities.is_empty() {
+        return slice.to_string();
+    }
+
+    let utf16_base = text[..eff_start].encode_utf16().count();
+    let utf16_len = slice.encode_utf16().count();
+    let utf16_limit = utf16_base + utf16_len;
+
+    let mut spans: Vec<HtmlEntitySpan> = Vec::new();
+    for ent in entities {
+        let (off, len, prio, open, close) = match ent {
+            tl::enums::MessageEntity::CustomEmoji(e) => (
+                e.offset,
+                e.length,
+                90u8,
+                format!("<tg-emoji emoji-id=\"{}\">", e.document_id),
+                "</tg-emoji>".to_string(),
+            ),
+            tl::enums::MessageEntity::Bold(e) => (e.offset, e.length, 20, "<b>".into(), "</b>".into()),
+            tl::enums::MessageEntity::Italic(e) => (e.offset, e.length, 25, "<i>".into(), "</i>".into()),
+            tl::enums::MessageEntity::Underline(e) => (e.offset, e.length, 30, "<u>".into(), "</u>".into()),
+            tl::enums::MessageEntity::Strike(e) => (e.offset, e.length, 35, "<s>".into(), "</s>".into()),
+            tl::enums::MessageEntity::Spoiler(e) => {
+                (e.offset, e.length, 40, "<tg-spoiler>".into(), "</tg-spoiler>".into())
+            }
+            tl::enums::MessageEntity::Code(e) => (e.offset, e.length, 70, "<code>".into(), "</code>".into()),
+            tl::enums::MessageEntity::Pre(e) => {
+                if e.language.trim().is_empty() {
+                    (e.offset, e.length, 65, "<pre>".into(), "</pre>".into())
+                } else {
+                    (
+                        e.offset,
+                        e.length,
+                        65,
+                        format!("<pre><code class=\"language-{}\">", escape_html(e.language.trim())),
+                        "</code></pre>".into(),
+                    )
+                }
+            }
+            tl::enums::MessageEntity::Blockquote(e) => (
+                e.offset,
+                e.length,
+                10,
+                if e.collapsed {
+                    "<blockquote expandable>".into()
+                } else {
+                    "<blockquote>".into()
+                },
+                "</blockquote>".into(),
+            ),
+            tl::enums::MessageEntity::TextUrl(e) => {
+                if e.url
+                    .get(..10)
+                    .map(|p| p.eq_ignore_ascii_case("buttonurl:"))
+                    .unwrap_or(false)
+                {
+                    (e.offset, e.length, 85, "[".into(), format!("]({})", e.url))
+                } else {
+                    (
+                        e.offset,
+                        e.length,
+                        50,
+                        format!("<a href=\"{}\">", escape_html(&e.url)),
+                        "</a>".into(),
+                    )
+                }
+            }
+            tl::enums::MessageEntity::MentionName(e) => (
+                e.offset,
+                e.length,
+                50,
+                format!("<a href=\"tg://user?id={}\">", e.user_id),
+                "</a>".into(),
+            ),
+            _ => continue,
+        };
+        if off < 0 || len <= 0 {
+            continue;
+        }
+        let s = off as usize;
+        let e = s + (len as usize);
+        if e <= utf16_base || s >= utf16_limit {
+            continue;
+        }
+        let rel_s = s.saturating_sub(utf16_base);
+        let rel_e = e.min(utf16_limit).saturating_sub(utf16_base);
+        if rel_s < rel_e {
+            spans.push(HtmlEntitySpan {
+                start: rel_s,
+                end: rel_e,
+                priority: prio,
+                open_tag: open,
+                close_tag: close,
+            });
+        }
+    }
+
+    serialize_utf16_spans_to_html(slice, spans)
 }
 
 /// Convert common Markdown emphasis (`**bold**`, `__italic__`, `~~strike~~`, `||spoiler||`, `` `code` ``)
@@ -755,7 +1219,7 @@ pub fn is_known_command(name: &str) -> bool {
         | "startvc" | "stopvc" | "vctitle" | "judulos" | "joinvc" | "naik" | "gbut" | "runyek" | "leavevc" | "turun" | "end"
         | "gcast" | "gikes" | "cancelgcast" | "addbl" | "delbl" | "listbl"
         | "del" | "purge" | "pin" | "unpin" | "kick" | "ban" | "unban" | "mute" | "unmute" | "gban" | "ungban" | "listgban" | "gbanlist" | "zombies" | "join" | "leave" | "kickme"
-        | "afk" | "unafk" | "pmpermit" | "ok" | "approve" | "no" | "disapprove"
+        | "afk" | "unafk" | "pmpermit" | "setpmpermit" | "getpmpermit" | "ok" | "approve" | "no" | "disapprove"
         | "pmwlcm" | "setpmwlcm" | "wlcm" | "setwlcm"
         | "save" | "addnote" | "get" | "sget" | "notes" | "clear" | "delnote" | "delallnote" | "filter" | "filters" | "stop" | "addsudo" | "delsudo" | "listsudo"
         | "ping" | "setemoji" | "alive" | "help" | "menu" | "prefix" | "setprefix" | "id" | "whois" | "info" | "tagall" | "canceltag" | "batal" | "spam" | "dspam" | "tr" | "translate" | "saran"
@@ -780,8 +1244,10 @@ pub fn command_plugin_category(cmd: &str) -> &'static str {
         "del" | "purge" | "pin" | "unpin" | "kick" | "ban" | "unban" | "mute" | "unmute"
         | "gban" | "ungban" | "listgban" | "gbanlist" | "zombies" | "join" | "leave"
         | "kickme" => "Admin & Moderasi",
-        "afk" | "unafk" | "pmpermit" | "ok" | "approve" | "no" | "disapprove" | "pmwlcm"
-        | "setpmwlcm" | "wlcm" | "setwlcm" => "AFK, PM Permit & Welcome",
+        "afk" | "unafk" | "pmpermit" | "setpmpermit" | "getpmpermit" | "ok" | "approve" | "no"
+        | "disapprove" | "pmwlcm" | "setpmwlcm" | "wlcm" | "setwlcm" => {
+            "AFK, PM Permit & Welcome"
+        }
         "save" | "addnote" | "get" | "sget" | "notes" | "clear" | "delnote" | "delallnote"
         | "filter" | "filters" | "stop" | "addsudo" | "delsudo" | "listsudo" | "mdhelp"
         | "markdownhelp" => "Notes, Filter & Sudo",
@@ -864,6 +1330,8 @@ pub async fn dispatch_command(ctx: CommandContext<'_>) {
         "afk" => afk_pm::cmd_afk(&ctx).await,
         "unafk" => afk_pm::cmd_unafk(&ctx).await,
         "pmpermit" => afk_pm::cmd_pmpermit(&ctx).await,
+        "setpmpermit" => afk_pm::cmd_setpmpermit(&ctx).await,
+        "getpmpermit" => afk_pm::cmd_getpmpermit(&ctx).await,
         "ok" | "approve" => afk_pm::cmd_approve(&ctx, true).await,
         "no" | "disapprove" => afk_pm::cmd_approve(&ctx, false).await,
         "pmwlcm" | "wlcm" => afk_pm::cmd_pmwlcm(&ctx).await,
@@ -1057,5 +1525,48 @@ mod tests {
     fn parses_telegram_flood_wait_seconds() {
         assert_eq!(parse_flood_wait_secs("RPC error 420: FLOOD_WAIT_42 (value: 42)"), Some(42));
         assert_eq!(parse_flood_wait_secs("CONNECTION_RESET"), None);
+    }
+
+    #[test]
+    fn parses_custom_emoji_html_nested_inside_bold() {
+        use grammers_tl_types::enums::MessageEntity;
+        let html = "<b><tg-emoji emoji-id=\"5269563867305879894\">🔥</tg-emoji> Promo</b> <emoji id=123456>⚡</emoji>";
+        let (plain, entities) = parse_html_with_custom_emoji(html);
+        assert_eq!(plain, "🔥 Promo ⚡");
+        let custom_ids: Vec<(i32, i32, i64)> = entities
+            .iter()
+            .filter_map(|e| match e {
+                MessageEntity::CustomEmoji(c) => Some((c.offset, c.length, c.document_id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            custom_ids,
+            vec![(0, 2, 5269563867305879894), (9, 1, 123456)]
+        );
+        assert!(entities.iter().any(|e| matches!(e, MessageEntity::Bold(_))));
+    }
+
+    #[test]
+    fn serializes_tl_entities_with_custom_emoji_and_offset() {
+        use grammers_tl_types as tl;
+        let full = ".save promo 🔥 Halo";
+        let fire_u16 = ".save promo ".encode_utf16().count() as i32;
+        let entities = vec![
+            tl::enums::MessageEntity::Bold(tl::types::MessageEntityBold {
+                offset: fire_u16,
+                length: 7, // 🔥 (2) + " Halo" (5)
+            }),
+            tl::enums::MessageEntity::CustomEmoji(tl::types::MessageEntityCustomEmoji {
+                offset: fire_u16,
+                length: 2,
+                document_id: 5368324170671202286,
+            }),
+        ];
+        let out = tl_message_to_telegram_html(full, &entities, ".save promo ".len());
+        assert_eq!(
+            out,
+            "<b><tg-emoji emoji-id=\"5368324170671202286\">🔥</tg-emoji> Halo</b>"
+        );
     }
 }

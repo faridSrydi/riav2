@@ -1,7 +1,11 @@
 use crate::manager::ClientManager;
-use crate::plugins::notes_filters::apply_note_placeholders;
-use crate::plugins::{escape_html, CommandContext};
+use crate::plugins::notes_filters::{apply_note_placeholders, extract_note_buttons};
+use crate::plugins::{
+    escape_html, html_has_custom_emoji, send_html_to_peer, tl_message_to_telegram_html,
+    CommandContext,
+};
 use chrono::Utc;
+use cilik_db::NoteEntry;
 use grammers_client::message::{InputMessage, Message};
 use grammers_client::peer::Peer;
 use grammers_client::Client;
@@ -73,10 +77,115 @@ pub async fn cmd_pmpermit(ctx: &CommandContext<'_>) {
             let cur = ctx.mgr.hot_cache().is_pmpermit_enabled(ctx.user_id);
             ctx.reply_html(format!(
                 "🛡️ Status PM Permit: <b>{}</b>\n\
-                 Gunakan <code>.pmpermit on</code> atau <code>.pmpermit off</code>.\n\
-                 Atur teks, media &amp; tombol PM Permit di Bot PM → <code>/setting</code> → <b>PmPermit</b>.",
+                 • Aktifkan/Matikan: <code>.pmpermit on</code> / <code>.pmpermit off</code>\n\
+                 • Atur teks (dukung emoji premium): <code>.setpmpermit &lt;teks&gt;</code> atau balas pesan\n\
+                 • Lihat pesan saat ini: <code>.getpmpermit</code>\n\
+                 • Media &amp; tombol: Bot PM → <code>/setting</code> → <b>PmPermit</b>.",
                 if cur { "AKTIF" } else { "NONAKTIF" }
             ))
+            .await;
+        }
+    }
+}
+
+/// Set custom PM Permit message directly from userbot (`.setpmpermit <teks>`, reply, or `.setpmpermit reset`),
+/// preserving Telegram Premium Custom Emojis, formatting, and `[Label](buttonurl:...)`.
+pub async fn cmd_setpmpermit(ctx: &CommandContext<'_>) {
+    if ctx
+        .cmd
+        .args
+        .first()
+        .map(|s| s.eq_ignore_ascii_case("reset") || s.eq_ignore_ascii_case("default"))
+        .unwrap_or(false)
+        && ctx.cmd.args.len() == 1
+    {
+        let _ = ctx.mgr.db().reset_pmpermit_entry(ctx.user_id).await;
+        ctx.reply_html("🔄 Pesan PM Permit dikembalikan ke pengaturan default.")
+            .await;
+        return;
+    }
+
+    let raw_content = if !ctx.cmd.args.is_empty() {
+        if let Some(byte_start) = ctx.args_byte_offset(0) {
+            tl_message_to_telegram_html(
+                ctx.msg.text(),
+                ctx.msg.fmt_entities().map(Vec::as_slice).unwrap_or(&[]),
+                byte_start,
+            )
+        } else {
+            ctx.cmd.args_raw.trim().to_string()
+        }
+    } else if let Some(rep) = ctx.msg.get_reply().await.ok().flatten() {
+        tl_message_to_telegram_html(rep.text(), rep.fmt_entities().map(Vec::as_slice).unwrap_or(&[]), 0)
+    } else {
+        ctx.reply_html(
+            "Usage: <code>.setpmpermit &lt;teks&gt;</code> (atau balas ke pesan, atau <code>.setpmpermit reset</code>).\n\
+             💡 Mendukung <b>emoji premium</b>, format teks, variabel <code>{name}</code>/<code>{mention}</code>/<code>{warn}</code>, dan tombol <code>[Label](buttonurl:...)</code>.",
+        )
+        .await;
+        return;
+    };
+
+    if raw_content.trim().is_empty() {
+        ctx.reply_html("⚠️ Isi pesan PM Permit tidak boleh kosong.")
+            .await;
+        return;
+    }
+
+    let (body, buttons) = extract_note_buttons(&raw_content);
+    let entry = NoteEntry {
+        content: if body.is_empty() && !buttons.is_empty() {
+            "🛡️ <b>PM Security</b> — Mohon tunggu persetujuan pemilik akun.".to_string()
+        } else {
+            body
+        },
+        buttons,
+        media_type: None,
+        file_id: None,
+    };
+
+    match ctx.mgr.db().set_pmpermit_entry(ctx.user_id, &entry).await {
+        Ok(_) => {
+            let btn_info = if entry.has_buttons() {
+                format!(" ({} tombol)", entry.buttons.len())
+            } else {
+                String::new()
+            };
+            ctx.reply_html(format!(
+                "✅ Pesan PM Permit berhasil disimpan! (<i>{}</i>{btn_info})\n\n<b>Preview:</b>\n{}",
+                entry.type_label(),
+                entry.content
+            ))
+            .await;
+        }
+        Err(e) => {
+            ctx.reply_html(format!(
+                "❌ Gagal menyimpan PM Permit: <code>{}</code>",
+                escape_html(&e.to_string())
+            ))
+            .await;
+        }
+    }
+}
+
+/// Show current custom PM Permit message rendered with Premium Custom Emojis.
+pub async fn cmd_getpmpermit(ctx: &CommandContext<'_>) {
+    match ctx.mgr.db().get_pmpermit_entry(ctx.user_id).await {
+        Ok(Some(entry)) if !entry.content.trim().is_empty() => {
+            let mut msg_html = format!("🛡️ <b>Pesan PM Permit saat ini:</b>\n\n{}", entry.content);
+            if !entry.buttons.is_empty() {
+                msg_html.push_str(&format!(
+                    "\n\n<i>({} tombol tersimpan)</i>",
+                    entry.buttons.len()
+                ));
+            }
+            ctx.reply_html(msg_html).await;
+        }
+        _ => {
+            ctx.reply_html(
+                "ℹ️ Belum ada pesan PM Permit kustom (masih menggunakan pesan default).\n\
+                 Gunakan <code>.setpmpermit &lt;teks&gt;</code> atau balas pesan untuk mengatur.",
+            )
             .await;
         }
     }
@@ -296,43 +405,53 @@ pub async fn handle_incoming_afk_and_pm(
             ("User".to_string(), "-".to_string())
         };
 
-        let inline_q = format!(
-            "pmpermit {owner_uid}|{warns}|{MAX_PM_WARNS}|{sender_uid}|{peer_uname}|{peer_name}"
-        );
-
-        let sent_inline_id = if let Some(peer_ref) = peer_ref_opt {
-            crate::plugins::send_inline_to_peer_returning_id(
-                mgr,
-                client,
-                owner_uid,
-                peer_ref,
-                &inline_q,
-                Some(msg.id()),
-            )
+        let pm_entry = mgr
+            .db()
+            .get_pmpermit_entry(owner_uid)
             .await
-        } else {
-            None
-        };
+            .ok()
+            .flatten();
 
-        if let Some(mid) = sent_inline_id {
-            if mid > 0 {
-                mgr.record_pm_warn_msg(owner_uid, sender_uid, mid);
+        // If custom PM Permit uses Premium Custom Emojis without buttons/Bot-API media,
+        // send directly via Userbot MTProto so animated Premium Custom Emojis render natively!
+        let prefer_direct_custom_emoji = pm_entry.as_ref().is_some_and(|e| {
+            !e.has_buttons() && !e.has_media() && html_has_custom_emoji(&e.content)
+        });
+
+        if !prefer_direct_custom_emoji {
+            let inline_q = format!(
+                "pmpermit {owner_uid}|{warns}|{MAX_PM_WARNS}|{sender_uid}|{peer_uname}|{peer_name}"
+            );
+
+            let sent_inline_id = if let Some(peer_ref) = peer_ref_opt {
+                crate::plugins::send_inline_to_peer_returning_id(
+                    mgr,
+                    client,
+                    owner_uid,
+                    peer_ref,
+                    &inline_q,
+                    Some(msg.id()),
+                )
+                .await
+            } else {
+                None
+            };
+
+            if let Some(mid) = sent_inline_id {
+                if mid > 0 {
+                    mgr.record_pm_warn_msg(owner_uid, sender_uid, mid);
+                }
+                return;
             }
-            return;
         }
 
-        // Plain text fallback if inline bot is unavailable (supports custom text template too!)
+        // Direct Userbot MTProto delivery (supports Premium Custom Emojis + placeholders + fallback if inline unavailable)
         let me_name = client
             .get_me()
             .await
             .map(|m| m.full_name())
             .unwrap_or_else(|_| "Owner".to_string());
-        let custom_text = mgr
-            .db()
-            .get_pmpermit_entry(owner_uid)
-            .await
-            .ok()
-            .flatten()
+        let custom_text = pm_entry
             .map(|e| e.content)
             .filter(|s| !s.trim().is_empty());
 
@@ -348,13 +467,21 @@ pub async fn handle_incoming_afk_and_pm(
         } else {
             format!(
                 "🛡️ <b>PM Security</b> (Peringatan <code>{warns}/{MAX_PM_WARNS}</code>)\n\n\
-                 Halo {peer_name}, mohon tunggu persetujuan pemilik akun dan jangan spam."
+                 Halo {}, mohon tunggu persetujuan pemilik akun dan jangan spam.",
+                escape_html(&peer_name)
             )
         };
 
-        let sent_msg = match msg.reply(InputMessage::new().html(&fallback_html)).await {
-            Ok(m) => Some(m),
-            Err(_) => msg.reply(InputMessage::new().text(&fallback_html)).await.ok(),
+        let sent_msg = if let Some(peer_ref) = peer_ref_opt {
+            send_html_to_peer(client, peer_ref, &fallback_html, Some(msg.id())).await
+        } else {
+            match msg
+                .reply(crate::plugins::input_message_from_html(&fallback_html))
+                .await
+            {
+                Ok(m) => Some(m),
+                Err(_) => msg.reply(InputMessage::new().text(&fallback_html)).await.ok(),
+            }
         };
         if let Some(m) = sent_msg {
             mgr.record_pm_warn_msg(owner_uid, sender_uid, m.id());
@@ -413,10 +540,15 @@ pub async fn cmd_setpmwlcm(ctx: &CommandContext<'_>) {
     }
     if let Ok(Some(replied)) = ctx.msg.get_reply().await {
         if replied.media().is_none() && !replied.text().trim().is_empty() {
+            let html = tl_message_to_telegram_html(
+                replied.text(),
+                replied.fmt_entities().map(Vec::as_slice).unwrap_or(&[]),
+                0,
+            );
             let _ = ctx
                 .mgr
                 .db()
-                .set_pm_welcome_text(ctx.user_id, replied.text())
+                .set_pm_welcome_text(ctx.user_id, &html)
                 .await;
             ctx.reply_html("WELCOME_MESSAGE has been successfully set!")
                 .await;
@@ -467,10 +599,15 @@ pub async fn cmd_setpmwlcm(ctx: &CommandContext<'_>) {
         }
         // Fallback: save caption/text if media copy failed
         if !replied.text().trim().is_empty() {
+            let html = tl_message_to_telegram_html(
+                replied.text(),
+                replied.fmt_entities().map(Vec::as_slice).unwrap_or(&[]),
+                0,
+            );
             let _ = ctx
                 .mgr
                 .db()
-                .set_pm_welcome_text(ctx.user_id, replied.text())
+                .set_pm_welcome_text(ctx.user_id, &html)
                 .await;
             ctx.reply_html("WELCOME_MESSAGE has been successfully set!")
                 .await;
@@ -494,10 +631,19 @@ pub async fn cmd_setpmwlcm(ctx: &CommandContext<'_>) {
         return;
     }
 
+    let html = if let Some(byte_start) = ctx.args_byte_offset(0) {
+        tl_message_to_telegram_html(
+            ctx.msg.text(),
+            ctx.msg.fmt_entities().map(Vec::as_slice).unwrap_or(&[]),
+            byte_start,
+        )
+    } else {
+        ctx.cmd.args_raw.trim().to_string()
+    };
     let _ = ctx
         .mgr
         .db()
-        .set_pm_welcome_text(ctx.user_id, ctx.cmd.args_raw.trim())
+        .set_pm_welcome_text(ctx.user_id, &html)
         .await;
     ctx.reply_html("WELCOME_MESSAGE has been successfully set!")
         .await;
@@ -599,7 +745,8 @@ pub fn format_pm_welcome_text(
         Some(u) => format!("@{}", escape_html(u.trim().trim_start_matches('@'))),
         None => "None".to_string(),
     };
-    let normalized = crate::plugins::markdown_to_telegram_html(template);
+    let normalized_emoji = crate::plugins::normalize_custom_emoji_tags(template);
+    let normalized = crate::plugins::markdown_to_telegram_html(&normalized_emoji);
     normalized
         .replace("{name}", &safe_name)
         .replace("{username}", &uname_disp)
@@ -665,38 +812,13 @@ pub async fn handle_incoming_pm_welcome(
                 resolved_uname.as_deref(),
                 sender_uid,
             );
-            let res = client
-                .send_message(
-                    dest_ref,
-                    InputMessage::new().html(&rendered).reply_to(Some(msg.id())),
-                )
-                .await;
-            if res.is_ok() {
+            if send_html_to_peer(client, dest_ref, &rendered, Some(msg.id()))
+                .await
+                .is_some()
+            {
                 sent_ok = true;
             } else {
-                let fallback_text = rendered
-                    .replace("<b>", "")
-                    .replace("</b>", "")
-                    .replace("<i>", "")
-                    .replace("</i>", "");
-                match client
-                    .send_message(
-                        dest_ref,
-                        InputMessage::new()
-                            .text(&fallback_text)
-                            .reply_to(Some(msg.id())),
-                    )
-                    .await
-                {
-                    Ok(_) => sent_ok = true,
-                    Err(err) => {
-                        tracing::warn!(
-                            owner_uid,
-                            sender_uid,
-                            "pmwlcm text reply failed: {err}"
-                        );
-                    }
-                }
+                tracing::warn!(owner_uid, sender_uid, "pmwlcm text reply failed");
             }
         }
         cilik_db::PmWelcomeContent::SavedMessageId(saved_id) => {

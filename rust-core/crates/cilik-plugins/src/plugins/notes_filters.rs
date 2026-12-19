@@ -3,7 +3,7 @@ use crate::plugins::{escape_html, CommandContext};
 use chrono::Utc;
 use chrono_tz::Asia::Jakarta;
 use cilik_db::NoteEntry;
-use grammers_client::message::{InputMessage, Message};
+use grammers_client::message::Message;
 use grammers_client::peer::Peer;
 use grammers_session::types::PeerKind;
 use serde_json::{json, Value};
@@ -237,7 +237,8 @@ pub fn apply_note_placeholders(
         safe_peer.clone()
     };
 
-    let converted = crate::plugins::markdown_to_telegram_html(template);
+    let normalized = crate::plugins::normalize_custom_emoji_tags(template);
+    let converted = crate::plugins::markdown_to_telegram_html(&normalized);
     converted
         .replace("{me}", &safe_me)
         .replace("{name}", &safe_peer)
@@ -269,15 +270,22 @@ pub async fn cmd_save_note(ctx: &CommandContext<'_>) {
     };
 
     let raw_content = if ctx.cmd.args.len() > 1 {
-        // Preserve newlines after the note name!
-        let text = ctx.msg.text();
-        if let Some(idx) = text.find(raw_name.as_str()) {
-            text[idx + raw_name.len()..].trim().to_string()
+        // Preserve newlines, formatting entities, and Telegram Premium Custom Emojis!
+        if let Some(byte_start) = ctx.args_byte_offset(1) {
+            crate::plugins::tl_message_to_telegram_html(
+                ctx.msg.text(),
+                ctx.msg.fmt_entities().map(Vec::as_slice).unwrap_or(&[]),
+                byte_start,
+            )
         } else {
             ctx.cmd.args[1..].join(" ")
         }
     } else if let Some(rep) = ctx.msg.get_reply().await.ok().flatten() {
-        rep.text().to_string()
+        crate::plugins::tl_message_to_telegram_html(
+            rep.text(),
+            rep.fmt_entities().map(Vec::as_slice).unwrap_or(&[]),
+            0,
+        )
     } else {
         ctx.reply_html("⚠️ Berikan isi note atau balas ke pesan teks.")
             .await;
@@ -405,8 +413,16 @@ pub async fn cmd_get_note(ctx: &CommandContext<'_>, silent: bool) {
         if note.has_buttons() {
             rendered.push_str("\n\n<i>(Inline bot diblokir di chat ini — tombol tidak dapat ditampilkan)</i>");
         }
-        if ctx.msg.reply(InputMessage::new().html(&rendered)).await.is_err() {
-            let _ = ctx.msg.reply(InputMessage::new().text(&rendered)).await;
+        if let Some(chat) = ctx.current_peer_ref().await {
+            let reply_id = if silent { None } else { Some(ctx.msg.id()) };
+            if crate::plugins::send_html_to_peer(ctx.client, chat, &rendered, reply_id)
+                .await
+                .is_none()
+            {
+                let _ = ctx.reply_html(&rendered).await;
+            }
+        } else {
+            ctx.reply_html(&rendered).await;
         }
         if silent {
             let _ = ctx.msg.delete().await;
@@ -414,7 +430,7 @@ pub async fn cmd_get_note(ctx: &CommandContext<'_>, silent: bool) {
         return;
     }
 
-    // Plain-text note (no buttons, no Bot API media)
+    // Plain-text / Premium-emoji note (no buttons, no Bot API media)
     let me_name = ctx
         .client
         .get_me()
@@ -426,25 +442,13 @@ pub async fn cmd_get_note(ctx: &CommandContext<'_>, silent: bool) {
 
     if silent {
         if let Some(chat) = ctx.current_peer_ref().await {
-            if ctx
-                .client
-                .send_message(chat, InputMessage::new().html(&rendered))
-                .await
-                .is_err()
-            {
-                let _ = ctx
-                    .client
-                    .send_message(chat, InputMessage::new().text(&rendered))
-                    .await;
-            }
+            let _ = crate::plugins::send_html_to_peer(ctx.client, chat, &rendered, None).await;
             let _ = ctx.msg.delete().await;
             return;
         }
     }
 
-    if ctx.msg.reply(InputMessage::new().html(&rendered)).await.is_err() {
-        let _ = ctx.msg.reply(InputMessage::new().text(&rendered)).await;
-    }
+    ctx.reply_html(&rendered).await;
 }
 
 pub async fn cmd_list_notes(ctx: &CommandContext<'_>) {
@@ -510,14 +514,21 @@ pub async fn cmd_save_filter(ctx: &CommandContext<'_>) {
         }
     };
     let raw_reply = if ctx.cmd.args.len() > 1 {
-        let text = ctx.msg.text();
-        if let Some(idx) = text.find(raw_trigger.as_str()) {
-            text[idx + raw_trigger.len()..].trim().to_string()
+        if let Some(byte_start) = ctx.args_byte_offset(1) {
+            crate::plugins::tl_message_to_telegram_html(
+                ctx.msg.text(),
+                ctx.msg.fmt_entities().map(Vec::as_slice).unwrap_or(&[]),
+                byte_start,
+            )
         } else {
             ctx.cmd.args[1..].join(" ")
         }
     } else if let Some(rep) = ctx.msg.get_reply().await.ok().flatten() {
-        rep.text().to_string()
+        crate::plugins::tl_message_to_telegram_html(
+            rep.text(),
+            rep.fmt_entities().map(Vec::as_slice).unwrap_or(&[]),
+            0,
+        )
     } else {
         ctx.reply_html("⚠️ Berikan teks balasan filter atau balas ke pesan.")
             .await;
@@ -695,21 +706,7 @@ pub async fn handle_incoming_filters(
         &sender_uname,
         sender_id,
     );
-    if client
-        .send_message(
-            peer_ref,
-            InputMessage::new().html(&rendered).reply_to(Some(msg.id())),
-        )
-        .await
-        .is_err()
-    {
-        let _ = client
-            .send_message(
-                peer_ref,
-                InputMessage::new().text(&rendered).reply_to(Some(msg.id())),
-            )
-            .await;
-    }
+    let _ = crate::plugins::send_html_to_peer(client, peer_ref, &rendered, Some(msg.id())).await;
 }
 
 // ==================== SUDO USERS ====================

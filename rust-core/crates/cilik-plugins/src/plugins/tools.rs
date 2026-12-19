@@ -33,18 +33,22 @@ fn format_human_uptime(mut seconds: u64) -> String {
     parts.join(":")
 }
 
-/// Parse v1 stored emote format `<emoji id=5269563867305879894>🏓</emoji>` into `(fallback_emoji, Some(doc_id))`.
+/// Parse stored emote format `<emoji id=5269563867305879894>🏓</emoji>` OR
+/// `<tg-emoji emoji-id="5269563867305879894">🏓</tg-emoji>` into `(fallback_emoji, Some(doc_id))`.
 fn parse_custom_emoji_tag(raw: &str, default_fallback: &str) -> (String, Option<i64>) {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("<emoji id=") {
-        if let Some((id_part, after_gt)) = rest.split_once('>') {
-            let clean_id = id_part.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() {
+        return (default_fallback.to_string(), None);
+    }
+    let normalized = crate::plugins::normalize_custom_emoji_tags(trimmed);
+    if let Some(rest) = normalized.strip_prefix("<tg-emoji emoji-id=\"") {
+        if let Some((id_part, after_gt)) = rest.split_once("\">") {
             let emoji_char = after_gt
-                .split("</emoji>")
+                .split("</tg-emoji>")
                 .next()
                 .unwrap_or(default_fallback)
                 .trim();
-            if let Ok(doc_id) = clean_id.parse::<i64>() {
+            if let Ok(doc_id) = id_part.trim().parse::<i64>() {
                 let fb = if emoji_char.is_empty() {
                     default_fallback
                 } else {
@@ -54,11 +58,7 @@ fn parse_custom_emoji_tag(raw: &str, default_fallback: &str) -> (String, Option<
             }
         }
     }
-    if trimmed.is_empty() {
-        (default_fallback.to_string(), None)
-    } else {
-        (trimmed.to_string(), None)
-    }
+    (trimmed.to_string(), None)
 }
 
 /// Build v1-exact Telegram Premium `.ping` message with REAL `MessageEntityCustomEmoji` entities!
@@ -208,7 +208,7 @@ pub async fn cmd_ping(ctx: &CommandContext<'_>) {
         .map(|u| matches!(&u.raw, tl::enums::User::User(raw) if raw.premium))
         .unwrap_or(false);
 
-    if ctx.user_id == ctx.mgr.config().owner_id || !is_premium {
+    if !is_premium {
         ctx.reply_html(format!("<b>🏓 Pong!</b>\n<code>{delta_str}</code>"))
             .await;
         return;
@@ -257,39 +257,113 @@ pub async fn cmd_ping(ctx: &CommandContext<'_>) {
         .await;
 }
 
-/// Exact v1 `.setemoji <pong|uptime|mention> <emoji>` — supports both standard and Telegram Premium custom emojis!
+/// Exact v1 `.setemoji <pong|uptime|mention> <emoji|reset>` (or reply to an emoji) —
+/// supports both standard and Telegram Premium custom emojis, even when invoked with an emoji prefix!
 pub async fn cmd_setemoji(ctx: &CommandContext<'_>) {
-    if ctx.cmd.args.len() < 2 {
-        ctx.reply_html("Usage: <code>.setemoji &lt;pong|uptime|mention&gt; &lt;emoji&gt;</code>")
-            .await;
+    if ctx.cmd.args.is_empty() {
+        ctx.reply_html(
+            "Usage: <code>.setemoji &lt;pong|uptime|mention&gt; &lt;emoji|reset&gt;</code> (atau balas ke pesan berisi emoji premium).",
+        )
+        .await;
         return;
     }
-    let key = match ctx.cmd.args[0].to_ascii_lowercase().as_str() {
-        "pong" => "EMOJI_PONG",
-        "uptime" => "EMOJI_UPTIME",
-        "mention" => "EMOJI_MENTION",
+    let (key, default_tag) = match ctx.cmd.args[0].to_ascii_lowercase().as_str() {
+        "pong" => ("EMOJI_PONG", DEFAULT_EMOJI_PONG),
+        "uptime" => ("EMOJI_UPTIME", DEFAULT_EMOJI_UPTIME),
+        "mention" => ("EMOJI_MENTION", DEFAULT_EMOJI_MENTION),
         _ => {
             ctx.reply_html("<b>Mapping tidak ditemukan.</b> Gunakan: <code>pong</code>, <code>uptime</code>, atau <code>mention</code>.")
                 .await;
             return;
         }
     };
-    let val_arg = ctx.cmd.args[1].trim();
-    let custom_id = ctx.msg.fmt_entities().and_then(|ents| {
-        ents.iter().find_map(|e| match e {
-            tl::enums::MessageEntity::CustomEmoji(ce) => Some(ce.document_id),
-            _ => None,
-        })
-    });
+
+    let (val_fallback, custom_id) = if ctx.cmd.args.len() >= 2 {
+        let val_arg = ctx.cmd.args[1].trim();
+        if val_arg.eq_ignore_ascii_case("reset") || val_arg.eq_ignore_ascii_case("default") {
+            let (def_fb, def_id) = parse_custom_emoji_tag(default_tag, "🏓");
+            match ctx.mgr.db().set_user_emote(ctx.user_id, key, default_tag).await {
+                Ok(_) => {
+                    let preview = match def_id {
+                        Some(id) => format!("<tg-emoji emoji-id=\"{id}\">{}</tg-emoji>", escape_html(&def_fb)),
+                        None => escape_html(&def_fb),
+                    };
+                    ctx.reply_html(format!("<b>🔄 <code>{key}</code> dikembalikan ke default:</b> {preview}"))
+                        .await;
+                }
+                Err(e) => {
+                    ctx.reply_html(format!(
+                        "❌ Gagal reset emoji: <code>{}</code>",
+                        escape_html(&e.to_string())
+                    ))
+                    .await;
+                }
+            }
+            return;
+        }
+        // Only inspect CustomEmoji entities AT OR AFTER `val_arg` so a Premium Emoji prefix is NEVER mistaken for the value!
+        let min_u16 = ctx
+            .args_byte_offset(1)
+            .map(|b| ctx.msg.text()[..b].encode_utf16().count() as i32)
+            .unwrap_or(0);
+        let found_id = ctx.msg.fmt_entities().and_then(|ents| {
+            ents.iter().find_map(|e| match e {
+                tl::enums::MessageEntity::CustomEmoji(ce) if ce.offset >= min_u16 => {
+                    Some(ce.document_id)
+                }
+                _ => None,
+            })
+        });
+        (val_arg.to_string(), found_id)
+    } else if let Some(rep) = ctx.msg.get_reply().await.ok().flatten() {
+        let rep_text = rep.text().trim();
+        let found_ce = rep.fmt_entities().and_then(|ents| {
+            ents.iter().find_map(|e| match e {
+                tl::enums::MessageEntity::CustomEmoji(ce) => Some((ce.offset, ce.length, ce.document_id)),
+                _ => None,
+            })
+        });
+        if let Some((off, len, doc_id)) = found_ce {
+            let u16s: Vec<u16> = rep.text().encode_utf16().collect();
+            let s = (off.max(0) as usize).min(u16s.len());
+            let e = (s + len.max(0) as usize).min(u16s.len());
+            let fb = String::from_utf16_lossy(&u16s[s..e]);
+            let fb_clean = if fb.trim().is_empty() {
+                "✨".to_string()
+            } else {
+                fb
+            };
+            (fb_clean, Some(doc_id))
+        } else if let Some(first_tok) = rep_text.split_whitespace().next() {
+            (first_tok.to_string(), None)
+        } else {
+            ctx.reply_html("⚠️ Pesan yang dibalas tidak mengandung emoji.")
+                .await;
+            return;
+        }
+    } else {
+        ctx.reply_html(
+            "Usage: <code>.setemoji &lt;pong|uptime|mention&gt; &lt;emoji|reset&gt;</code> (atau balas ke pesan berisi emoji).",
+        )
+        .await;
+        return;
+    };
+
     let stored = match custom_id {
-        Some(doc_id) => format!("<emoji id={doc_id}>{val_arg}</emoji>"),
-        None => val_arg.to_string(),
+        Some(doc_id) => format!("<emoji id={doc_id}>{val_fallback}</emoji>"),
+        None => val_fallback.clone(),
     };
     match ctx.mgr.db().set_user_emote(ctx.user_id, key, &stored).await {
         Ok(_) => {
+            let rendered_val = match custom_id {
+                Some(doc_id) => format!(
+                    "<tg-emoji emoji-id=\"{doc_id}\">{}</tg-emoji>",
+                    escape_html(&val_fallback)
+                ),
+                None => escape_html(&val_fallback),
+            };
             ctx.reply_html(format!(
-                "<b>✅ <code>{key}</code> Berhasil di setting ke:</b> {}",
-                escape_html(val_arg)
+                "<b>✅ <code>{key}</code> berhasil diset ke:</b> {rendered_val}"
             ))
             .await;
         }
@@ -436,7 +510,7 @@ pub async fn cmd_prefix(ctx: &CommandContext<'_>) {
         ));
         ctx.reply_html(format!(
             "⚙️ Prefix aktif: <code>{cur}</code>\n\
-             💡 Contoh ubah: <code>.setprefix . - ! ^</code> atau <code>.setprefix none</code> (tanpa prefix)."
+             💡 Contoh ubah: <code>.setprefix . - ! ^</code>, emoji / emoji premium <code>.setprefix 👑 ⚡️</code>, atau <code>.setprefix none</code> (tanpa prefix)."
         ))
         .await;
         return;
@@ -452,14 +526,27 @@ pub async fn cmd_prefix(ctx: &CommandContext<'_>) {
     match ctx.mgr.db().set_prefixes(ctx.user_id, &new_prefs).await {
         Ok(_) => {
             ctx.mgr.set_prefixes_cache(ctx.user_id, new_prefs.clone());
-            let display = escape_html(&crate::command::format_prefixes_display(&new_prefs));
+            let rich_args = ctx.args_byte_offset(0).map(|b| {
+                crate::plugins::tl_message_to_telegram_html(
+                    ctx.msg.text(),
+                    ctx.msg.fmt_entities().map(Vec::as_slice).unwrap_or(&[]),
+                    b,
+                )
+            });
             let hint = if new_prefs.iter().any(|p| p.is_empty()) {
                 "\n💡 <i>Mode non-prefix aktif — kamu bisa ketik perintah langsung (contoh: <code>ping</code>, <code>help</code>, <code>setprefix .</code>).</i>"
             } else {
                 ""
             };
-            ctx.reply_html(format!("✅ Prefix diperbarui: <code>{display}</code>{hint}"))
-                .await;
+            if let Some(rich) = rich_args.filter(|s| crate::plugins::html_has_custom_emoji(s)) {
+                // Render Premium Custom Emojis outside <code> so Telegram animates them cleanly!
+                ctx.reply_html(format!("✅ Prefix diperbarui: {rich}{hint}"))
+                    .await;
+            } else {
+                let display = escape_html(&crate::command::format_prefixes_display(&new_prefs));
+                ctx.reply_html(format!("✅ Prefix diperbarui: <code>{display}</code>{hint}"))
+                    .await;
+            }
         }
         Err(e) => {
             ctx.reply_html(format!(
