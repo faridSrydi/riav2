@@ -1161,7 +1161,8 @@ async fn build_reuploaded_media(
                 )
                 .await?;
 
-            // Optional custom thumbnail (replied photo) OR preserve source video thumbnail
+            // Optional custom thumbnail (replied photo) OR preserve source video thumbnail.
+            // Uses lightweight single-shot transfer (no semaphore re-acquisition -> zero deadlock!).
             let thumb_input = if let Some(thumb_msg) = custom_thumb_msg {
                 if let Some(ExtractedMedia::Photo {
                     location: tloc,
@@ -1170,31 +1171,42 @@ async fn build_reuploaded_media(
                     ..
                 }) = extract_media_from_raw(&thumb_msg.raw)
                 {
-                    engine
-                        .stream_reupload_file(
-                            client,
-                            &format!("{task_id}-thumb"),
-                            tloc,
-                            tdc,
-                            tsz,
-                            "thumb.jpg".to_string(),
-                            |_| {},
-                        )
-                        .await
-                        .ok()
+                    if tsz <= 512 * 1024 {
+                        engine
+                            .fetch_and_upload_small_file(
+                                client,
+                                tloc,
+                                tdc,
+                                "thumb.jpg".to_string(),
+                                None,
+                            )
+                            .await
+                            .ok()
+                    } else {
+                        engine
+                            .stream_reupload_file(
+                                client,
+                                &format!("{task_id}-thumb"),
+                                tloc,
+                                tdc,
+                                tsz,
+                                "thumb.jpg".to_string(),
+                                |_| {},
+                            )
+                            .await
+                            .ok()
+                    }
                 } else {
                     None
                 }
             } else if let Some((tloc, tdc)) = thumb_loc {
                 engine
-                    .stream_reupload_file(
+                    .fetch_and_upload_small_file(
                         client,
-                        &format!("{task_id}-thumb"),
                         tloc,
                         tdc,
-                        0,
                         "thumb.jpg".to_string(),
-                        |_| {},
+                        None,
                     )
                     .await
                     .ok()

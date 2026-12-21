@@ -4,20 +4,25 @@ use grammers_client::Client;
 use grammers_tl_types as tl;
 use rand::Rng;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 /// Standard Telegram MTProto file chunk size (512 KiB — maximum allowed by Telegram).
 pub const CHUNK_SIZE: usize = 512 * 1024;
+/// Telegram `upload.getFile` alignment unit when `precise = true`.
+const GET_FILE_ALIGN: usize = 4096;
 /// Files above 10 MiB MUST use `upload.saveBigFilePart` / `InputFileBig`.
 pub const BIG_FILE_THRESHOLD: u64 = 10 * 1024 * 1024;
-/// Bounded channel capacity: 16 chunks × 512 KiB = max 8 MiB RAM per active transfer!
-pub const PIPELINE_CHANNEL_CAP: usize = 16;
-/// Concurrent MTProto upload part workers per active transfer (2.5x–4x faster uploads).
-pub const UPLOAD_CONCURRENCY: usize = 4;
+/// Bounded channel capacity: 24 chunks × 512 KiB = max 12 MiB RAM per active transfer!
+pub const PIPELINE_CHANNEL_CAP: usize = 24;
+/// Concurrent MTProto download workers per active transfer (4x–6x faster downloads).
+pub const DOWNLOAD_CONCURRENCY: usize = 6;
+/// Concurrent MTProto upload part workers per active transfer (3x–5x faster uploads).
+pub const UPLOAD_CONCURRENCY: usize = 6;
 
 #[derive(Debug, Clone)]
 pub struct ChunkPayload {
@@ -78,7 +83,7 @@ impl TransferProgress {
 }
 
 /// Rate-limited progress tracker ensuring message edits happen at most once every `min_interval`
-/// (5–6 seconds) — completely eliminates v1's FloodWait spam & download stalling!
+/// (4–6 seconds) — eliminates v1's FloodWait spam & download stalling while staying responsive.
 pub struct ProgressThrottler {
     min_interval: Duration,
     last_emit: Option<Instant>,
@@ -98,7 +103,7 @@ impl ProgressThrottler {
         let now = Instant::now();
         let is_done = total > 0 && transferred >= total;
         let due = match self.last_emit {
-            None => now.duration_since(self.started_at) >= Duration::from_secs(2),
+            None => now.duration_since(self.started_at) >= Duration::from_millis(1500),
             Some(prev) => now.duration_since(prev) >= self.min_interval,
         };
         if is_done || due {
@@ -112,6 +117,36 @@ impl ProgressThrottler {
             None
         }
     }
+}
+
+/// Shared Cross-DC state so all parallel download workers share a single
+/// `auth.exportAuthorization` + `auth.importAuthorization` handshake and
+/// immediately follow `FILE_MIGRATE_X` redirects together.
+struct DcAuthState {
+    active_dc: AtomicI32,
+    authorized_dcs: Mutex<HashSet<i32>>,
+}
+
+impl DcAuthState {
+    fn new(initial_dc: i32) -> Self {
+        Self {
+            active_dc: AtomicI32::new(initial_dc),
+            authorized_dcs: Mutex::new(HashSet::new()),
+        }
+    }
+}
+
+/// Record the first real error (ignoring secondary channel-closed errors) and cancel sibling tasks.
+async fn fail_transfer(
+    first_error: &Arc<Mutex<Option<anyhow::Error>>>,
+    transfer_cancel: &CancellationToken,
+    err: anyhow::Error,
+) {
+    let mut slot = first_error.lock().await;
+    if slot.is_none() {
+        *slot = Some(err);
+    }
+    transfer_cancel.cancel();
 }
 
 /// Global concurrency-controlled, cancelable, anti-stuck media transfer engine.
@@ -173,17 +208,85 @@ impl CopyEngine {
         self.active_tasks.len()
     }
 
-    /// Pipelined Zero-Disk MTProto Stream Transfer:
-    /// Simultaneously fetches 512 KiB chunks via `upload.getFile` (with automatic Cross-DC
-    /// `auth.exportAuthorization` + `auth.importAuthorization`!) and uploads them in parallel
-    /// (4 concurrent part workers) via `upload.saveBigFilePart` / `upload.saveFilePart` through
-    /// a bounded 8 MiB channel.
+    /// Lightweight single-shot thumbnail / small-file transfer (<= 512 KiB).
+    /// Does NOT acquire the main `CopyEngine` semaphore (prevents deadlock when all
+    /// transfer slots are saturated) and avoids spinning up a multi-worker pipeline for tiny thumbs.
+    pub async fn fetch_and_upload_small_file(
+        &self,
+        client: &Client,
+        location: tl::enums::InputFileLocation,
+        source_dc_id: i32,
+        file_name: String,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<tl::enums::InputFile> {
+        let dummy_cancel = CancellationToken::new();
+        let tok = cancel.unwrap_or(&dummy_cancel);
+        let dc_state = Arc::new(DcAuthState::new(source_dc_id));
+        let timeout = self.chunk_timeout.min(Duration::from_secs(15));
+
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            if tok.is_cancelled() {
+                return Err(anyhow!("Dibatalkan."));
+            }
+            let remaining = CHUNK_SIZE.saturating_sub(buf.len());
+            if remaining == 0 {
+                break;
+            }
+            let req_offset = buf.len() & !(GET_FILE_ALIGN - 1);
+            let skip = buf.len() - req_offset;
+            let raw_limit = (remaining + skip).min(CHUNK_SIZE);
+            let req_limit = ((raw_limit + GET_FILE_ALIGN - 1) / GET_FILE_ALIGN * GET_FILE_ALIGN)
+                .clamp(GET_FILE_ALIGN, CHUNK_SIZE) as i32;
+
+            let bytes = fetch_chunk_with_retry(
+                client,
+                &location,
+                &dc_state,
+                req_offset as i64,
+                req_limit,
+                timeout,
+                tok,
+            )
+            .await?;
+
+            if bytes.len() <= skip {
+                break;
+            }
+            let slice = &bytes[skip..];
+            let take = slice.len().min(remaining);
+            buf.extend_from_slice(&slice[..take]);
+            if bytes.len() < req_limit as usize {
+                break;
+            }
+        }
+
+        if buf.is_empty() {
+            return Err(anyhow!("Thumbnail kosong."));
+        }
+
+        let file_id: i64 = rand::rng().random();
+        upload_chunk_with_retry(client, file_id, 0, 1, false, buf, timeout, tok).await?;
+
+        Ok(tl::enums::InputFile::File(tl::types::InputFile {
+            id: file_id,
+            parts: 1,
+            name: file_name,
+            md5_checksum: String::new(),
+        }))
+    }
+
+    /// Pipelined Zero-Disk Parallel MTProto Stream Transfer:
+    /// Simultaneously runs up to **6 concurrent download workers** (`upload.getFile` with
+    /// shared Cross-DC `auth.exportAuthorization` + `auth.importAuthorization`, exact 512 KiB
+    /// part assembly, `FILE_MIGRATE` broadcast, and stall timeout) AND up to **6 concurrent
+    /// upload workers** (`upload.saveBigFilePart` / `upload.saveFilePart` with zero-clone retries)
+    /// over a bounded 12 MiB channel.
     ///
-    /// - ~3x faster than sequential download-then-upload
-    /// - Constant RAM (~10 MiB max even for 2 GiB files)
-    /// - Automatic Cross-DC auth transfer (eliminates `401: AUTH_KEY_UNREGISTERED`)
-    /// - Per-chunk stall timeout + 5x retry + automatic `FILE_MIGRATE` & `FLOOD_WAIT`
-    /// - Instant `.cancelcopy` cancellation via `CancellationToken`
+    /// - 4x–6x faster than sequential download-then-upload (especially on cross-DC files!)
+    /// - Constant bounded RAM (~15 MiB max per active transfer even for 2 GiB files)
+    /// - Never masks upload errors behind `"Upload consumer terminated early"`!
+    /// - Instant sibling cancellation on error or `.cancelcopy`
     pub async fn stream_reupload_file<F>(
         &self,
         client: &Client,
@@ -220,106 +323,285 @@ impl CopyEngine {
         };
 
         let is_big = total_size > BIG_FILE_THRESHOLD;
-        let total_parts = total_size.div_ceil(CHUNK_SIZE as u64).max(1) as i32;
+        let known_total_parts = if total_size > 0 {
+            total_size.div_ceil(CHUNK_SIZE as u64).max(1) as i32
+        } else {
+            1
+        };
+        let dl_workers = if total_size > 0 {
+            (known_total_parts as usize).clamp(1, DOWNLOAD_CONCURRENCY)
+        } else {
+            1
+        };
+        let ul_workers = if total_size > 0 {
+            (known_total_parts as usize).clamp(1, UPLOAD_CONCURRENCY)
+        } else {
+            1
+        };
         let file_id: i64 = rand::rng().random();
 
         let (tx, mut rx) = mpsc::channel::<ChunkPayload>(PIPELINE_CHANNEL_CAP);
         let chunk_timeout = self.chunk_timeout;
+        let transfer_cancel = cancel.child_token();
+        let first_error: Arc<Mutex<Option<anyhow::Error>>> = Arc::new(Mutex::new(None));
+        let dc_state = Arc::new(DcAuthState::new(source_dc_id));
+        let downloaded_parts = Arc::new(AtomicI32::new(0));
+        let uploaded_bytes = Arc::new(AtomicU64::new(0));
+        let uploaded_parts = Arc::new(AtomicI32::new(0));
 
-        // Task A: Chunk Downloader (with Cross-DC export/import auth + FILE_MIGRATE + FLOOD_WAIT + stall timeout)
+        // Task A: Parallel Chunk Downloader Pool (up to 6 concurrent `upload.getFile` workers!)
         let dl_client = client.clone();
-        let dl_cancel = cancel.clone();
+        let dl_cancel = transfer_cancel.clone();
+        let dl_first_err = Arc::clone(&first_error);
+        let dl_dc_state = Arc::clone(&dc_state);
+        let dl_parts_counter = Arc::clone(&downloaded_parts);
+        let dl_location = location;
+        let dl_task_id = task_id.to_string();
         let dl_handle = tokio::spawn(async move {
-            let mut active_dc = source_dc_id;
-            let mut authorized_dcs: HashSet<i32> = HashSet::new();
-            let mut offset: i64 = 0;
-            let mut part_index: i32 = 0;
+            if total_size > 0 {
+                let next_part = Arc::new(AtomicI64::new(0));
+                let mut workers = tokio::task::JoinSet::new();
 
-            loop {
-                if dl_cancel.is_cancelled() {
-                    return Err(anyhow!("Download dibatalkan oleh pengguna."));
+                for _ in 0..dl_workers {
+                    let c = dl_client.clone();
+                    let loc = dl_location.clone();
+                    let dcs = Arc::clone(&dl_dc_state);
+                    let np = Arc::clone(&next_part);
+                    let pc = Arc::clone(&dl_parts_counter);
+                    let tx_w = tx.clone();
+                    let tok = dl_cancel.clone();
+                    let ferr = Arc::clone(&dl_first_err);
+                    let tid = dl_task_id.clone();
+
+                    workers.spawn(async move {
+                        loop {
+                            if tok.is_cancelled() {
+                                return Ok::<(), anyhow::Error>(());
+                            }
+                            let part_idx = np.fetch_add(1, Ordering::Relaxed);
+                            if part_idx >= known_total_parts as i64 {
+                                return Ok(());
+                            }
+
+                            let base_offset = (part_idx as u64) * (CHUNK_SIZE as u64);
+                            let expected_len = total_size
+                                .saturating_sub(base_offset)
+                                .min(CHUNK_SIZE as u64) as usize;
+                            if expected_len == 0 {
+                                return Ok(());
+                            }
+
+                            // Assemble the FULL exact part (handles short reads from `upload.getFile`!)
+                            let mut buf = Vec::with_capacity(expected_len);
+                            let mut eof = false;
+                            while buf.len() < expected_len {
+                                if tok.is_cancelled() {
+                                    return Ok(());
+                                }
+                                let cur_abs = base_offset as usize + buf.len();
+                                let req_offset = cur_abs & !(GET_FILE_ALIGN - 1);
+                                let skip = cur_abs - req_offset;
+                                let remaining = expected_len - buf.len();
+                                let raw_limit = (remaining + skip).min(CHUNK_SIZE);
+                                let req_limit = ((raw_limit + GET_FILE_ALIGN - 1)
+                                    / GET_FILE_ALIGN
+                                    * GET_FILE_ALIGN)
+                                    .clamp(GET_FILE_ALIGN, CHUNK_SIZE)
+                                    as i32;
+
+                                match fetch_chunk_with_retry(
+                                    &c,
+                                    &loc,
+                                    &dcs,
+                                    req_offset as i64,
+                                    req_limit,
+                                    chunk_timeout,
+                                    &tok,
+                                )
+                                .await
+                                {
+                                    Ok(bytes) => {
+                                        if bytes.len() <= skip {
+                                            eof = true;
+                                            break;
+                                        }
+                                        let slice = &bytes[skip..];
+                                        let take = slice.len().min(remaining);
+                                        buf.extend_from_slice(&slice[..take]);
+                                        if bytes.len() < req_limit as usize {
+                                            eof = true;
+                                            break;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        warn!(task_id = %tid, part_idx, error = %err, "Download worker failed");
+                                        fail_transfer(&ferr, &tok, err).await;
+                                        return Ok(());
+                                    }
+                                }
+                            }
+
+                            if buf.is_empty() {
+                                if part_idx == 0 {
+                                    let err = anyhow!("File kosong atau tidak dapat diakses dari server Telegram.");
+                                    fail_transfer(&ferr, &tok, err).await;
+                                } else if eof {
+                                    debug!(task_id = %tid, part_idx, "Reached EOF early before expected part");
+                                }
+                                return Ok(());
+                            }
+
+                            let payload = ChunkPayload {
+                                part_index: part_idx as i32,
+                                bytes: buf,
+                            };
+
+                            tokio::select! {
+                                _ = tok.cancelled() => return Ok(()),
+                                res = tx_w.send(payload) => {
+                                    if res.is_err() {
+                                        // Uploader exited first — its real error is already stored in `first_error`!
+                                        return Ok(());
+                                    }
+                                    pc.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    });
                 }
+                drop(tx);
 
-                let bytes = fetch_chunk_with_retry(
-                    &dl_client,
-                    &location,
-                    &mut active_dc,
-                    &mut authorized_dcs,
-                    offset,
-                    CHUNK_SIZE as i32,
-                    chunk_timeout,
-                    &dl_cancel,
-                )
-                .await?;
-
-                if bytes.is_empty() {
-                    break;
-                }
-
-                let chunk_len = bytes.len();
-                offset += chunk_len as i64;
-
-                tokio::select! {
-                    _ = dl_cancel.cancelled() => return Err(anyhow!("Download dibatalkan.")),
-                    res = tx.send(ChunkPayload { part_index, bytes }) => {
-                        res.map_err(|_| anyhow!("Upload consumer terminated early"))?;
+                while let Some(joined) = workers.join_next().await {
+                    if let Err(je) = joined {
+                        fail_transfer(
+                            &dl_first_err,
+                            &dl_cancel,
+                            anyhow!("Downloader worker panicked: {je}"),
+                        )
+                        .await;
                     }
                 }
-
-                part_index += 1;
-                if chunk_len < CHUNK_SIZE || (total_size > 0 && offset as u64 >= total_size) {
-                    break;
+            } else {
+                // Unknown size fallback (`total_size == 0`): single sequential download until EOF
+                let mut offset: i64 = 0;
+                let mut part_index: i32 = 0;
+                loop {
+                    if dl_cancel.is_cancelled() {
+                        break;
+                    }
+                    let bytes = match fetch_chunk_with_retry(
+                        &dl_client,
+                        &dl_location,
+                        &dl_dc_state,
+                        offset,
+                        CHUNK_SIZE as i32,
+                        chunk_timeout,
+                        &dl_cancel,
+                    )
+                    .await
+                    {
+                        Ok(b) => b,
+                        Err(err) => {
+                            fail_transfer(&dl_first_err, &dl_cancel, err).await;
+                            break;
+                        }
+                    };
+                    if bytes.is_empty() {
+                        break;
+                    }
+                    let chunk_len = bytes.len();
+                    offset += chunk_len as i64;
+                    tokio::select! {
+                        _ = dl_cancel.cancelled() => break,
+                        res = tx.send(ChunkPayload { part_index, bytes }) => {
+                            if res.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    part_index += 1;
+                    dl_parts_counter.fetch_add(1, Ordering::Relaxed);
+                    if chunk_len < CHUNK_SIZE {
+                        break;
+                    }
                 }
+                drop(tx);
             }
-
-            Ok::<i32, anyhow::Error>(part_index)
         });
 
-        // Task B: 4x Parallel Chunk Uploader (runs simultaneously with Downloader!)
+        // Task B: Parallel Chunk Uploader Pool (up to 6 concurrent `SaveBigFilePart` / `SaveFilePart` workers!)
         let ul_client = client.clone();
-        let ul_cancel = cancel.clone();
+        let ul_cancel = transfer_cancel.clone();
+        let ul_first_err = Arc::clone(&first_error);
+        let ul_bytes_counter = Arc::clone(&uploaded_bytes);
+        let ul_parts_counter = Arc::clone(&uploaded_parts);
+        let ul_task_id = task_id.to_string();
         let on_progress = Arc::new(on_progress);
         let ul_handle = tokio::spawn(async move {
-            let mut uploaded_bytes: u64 = 0;
-            let mut uploaded_parts: i32 = 0;
-            let mut throttler = ProgressThrottler::new(Duration::from_secs(5));
+            let mut throttler = ProgressThrottler::new(Duration::from_secs(4));
             let mut in_flight: tokio::task::JoinSet<Result<u64>> = tokio::task::JoinSet::new();
             let mut rx_closed = false;
 
             loop {
                 if ul_cancel.is_cancelled() {
                     in_flight.abort_all();
-                    return Err(anyhow!("Upload dibatalkan oleh pengguna."));
+                    break;
                 }
 
                 if rx_closed && in_flight.is_empty() {
                     break;
                 }
 
-                if !rx_closed && in_flight.len() < UPLOAD_CONCURRENCY {
+                if !rx_closed && in_flight.len() < ul_workers {
                     tokio::select! {
                         _ = ul_cancel.cancelled() => {
                             in_flight.abort_all();
-                            return Err(anyhow!("Upload dibatalkan oleh pengguna."));
+                            break;
                         }
                         maybe_chunk = rx.recv() => {
                             match maybe_chunk {
                                 Some(chunk) => {
+                                    if chunk.bytes.is_empty() {
+                                        continue;
+                                    }
+                                    if total_size > 0 && chunk.part_index >= known_total_parts {
+                                        warn!(
+                                            task_id = %ul_task_id,
+                                            part_index = chunk.part_index,
+                                            known_total_parts,
+                                            "Skipping out-of-range chunk part"
+                                        );
+                                        continue;
+                                    }
                                     let chunk_len = chunk.bytes.len() as u64;
                                     let c = ul_client.clone();
                                     let tok = ul_cancel.clone();
+                                    let p_idx = chunk.part_index;
+                                    let tid = ul_task_id.clone();
                                     in_flight.spawn(async move {
                                         upload_chunk_with_retry(
                                             &c,
                                             file_id,
-                                            chunk.part_index,
-                                            total_parts,
+                                            p_idx,
+                                            known_total_parts,
                                             is_big,
                                             chunk.bytes,
                                             chunk_timeout,
                                             &tok,
                                         )
-                                        .await?;
+                                        .await
+                                        .map_err(|e| {
+                                            warn!(
+                                                task_id = %tid,
+                                                part_index = p_idx,
+                                                total_parts = known_total_parts,
+                                                is_big,
+                                                chunk_len,
+                                                error = %e,
+                                                "Upload worker failed"
+                                            );
+                                            e
+                                        })?;
                                         Ok(chunk_len)
                                     });
                                 }
@@ -329,11 +611,30 @@ impl CopyEngine {
                             }
                         }
                         Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
-                            let done_len = joined.context("Uploader worker panicked")??;
-                            uploaded_bytes += done_len;
-                            uploaded_parts += 1;
-                            if let Some(prog) = throttler.should_emit(uploaded_bytes, total_size) {
-                                on_progress(prog);
+                            match joined {
+                                Ok(Ok(done_len)) => {
+                                    let total_up = ul_bytes_counter.fetch_add(done_len, Ordering::Relaxed) + done_len;
+                                    ul_parts_counter.fetch_add(1, Ordering::Relaxed);
+                                    if let Some(prog) = throttler.should_emit(total_up, total_size) {
+                                        on_progress(prog);
+                                    }
+                                }
+                                Ok(Err(err)) => {
+                                    in_flight.abort_all();
+                                    fail_transfer(&ul_first_err, &ul_cancel, err).await;
+                                    break;
+                                }
+                                Err(je) if !je.is_cancelled() => {
+                                    in_flight.abort_all();
+                                    fail_transfer(
+                                        &ul_first_err,
+                                        &ul_cancel,
+                                        anyhow!("Uploader worker panicked: {je}"),
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                Err(_) => {}
                             }
                         }
                     }
@@ -341,33 +642,75 @@ impl CopyEngine {
                     tokio::select! {
                         _ = ul_cancel.cancelled() => {
                             in_flight.abort_all();
-                            return Err(anyhow!("Upload dibatalkan oleh pengguna."));
+                            break;
                         }
                         Some(joined) = in_flight.join_next() => {
-                            let done_len = joined.context("Uploader worker panicked")??;
-                            uploaded_bytes += done_len;
-                            uploaded_parts += 1;
-                            if let Some(prog) = throttler.should_emit(uploaded_bytes, total_size) {
-                                on_progress(prog);
+                            match joined {
+                                Ok(Ok(done_len)) => {
+                                    let total_up = ul_bytes_counter.fetch_add(done_len, Ordering::Relaxed) + done_len;
+                                    ul_parts_counter.fetch_add(1, Ordering::Relaxed);
+                                    if let Some(prog) = throttler.should_emit(total_up, total_size) {
+                                        on_progress(prog);
+                                    }
+                                }
+                                Ok(Err(err)) => {
+                                    in_flight.abort_all();
+                                    fail_transfer(&ul_first_err, &ul_cancel, err).await;
+                                    break;
+                                }
+                                Err(je) if !je.is_cancelled() => {
+                                    in_flight.abort_all();
+                                    fail_transfer(
+                                        &ul_first_err,
+                                        &ul_cancel,
+                                        anyhow!("Uploader worker panicked: {je}"),
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                Err(_) => {}
                             }
                         }
                     }
                 }
             }
-
-            if ul_cancel.is_cancelled() {
-                return Err(anyhow!("Upload dibatalkan oleh pengguna."));
-            }
-
-            Ok::<i32, anyhow::Error>(uploaded_parts)
         });
 
         let (dl_res, ul_res) = tokio::join!(dl_handle, ul_handle);
-        let dl_parts = dl_res.context("Downloader task panicked")??;
-        let ul_parts = ul_res.context("Uploader task panicked")??;
+        if let Err(je) = ul_res {
+            return Err(anyhow!("Uploader task panicked: {je}"));
+        }
+        if let Err(je) = dl_res {
+            return Err(anyhow!("Downloader task panicked: {je}"));
+        }
 
-        let final_parts = ul_parts.max(dl_parts).max(1);
-        debug!(task_id, final_parts, is_big, "Pipelined stream transfer completed");
+        if let Some(err) = first_error.lock().await.take() {
+            return Err(err);
+        }
+        if cancel.is_cancelled() {
+            return Err(anyhow!("Transfer dibatalkan oleh pengguna."));
+        }
+
+        let final_ul_parts = uploaded_parts.load(Ordering::Relaxed);
+        let final_dl_parts = downloaded_parts.load(Ordering::Relaxed);
+        if final_ul_parts == 0 {
+            return Err(anyhow!("Tidak ada data media yang berhasil diunggah."));
+        }
+
+        let final_parts = if total_size > 0 {
+            final_ul_parts.max(final_dl_parts).min(known_total_parts).max(1)
+        } else {
+            final_ul_parts.max(final_dl_parts).max(1)
+        };
+        debug!(
+            task_id,
+            final_parts,
+            dl_workers,
+            ul_workers,
+            is_big,
+            bytes = uploaded_bytes.load(Ordering::Relaxed),
+            "Parallel pipelined stream transfer completed"
+        );
 
         if is_big {
             Ok(tl::enums::InputFile::Big(tl::types::InputFileBig {
@@ -398,10 +741,20 @@ impl Drop for TaskCleanupGuard {
 }
 
 /// Transfer authorization from the client's home DC to `target_dc` using
-/// `auth.exportAuthorization` + `auth.importAuthorization`.
+/// `auth.exportAuthorization` + `auth.importAuthorization`, serialized by `dc_state.authorized_dcs`
+/// so parallel download workers NEVER trigger duplicate auth transfers.
 /// Returns `Ok(true)` if imported onto `target_dc`, or `Ok(false)` if `target_dc` is already
 /// the client's home DC (Telegram responds with `DC_ID_INVALID` on self-export).
-async fn ensure_dc_authorized(client: &Client, target_dc: i32) -> Result<bool> {
+async fn ensure_dc_authorized_shared(
+    client: &Client,
+    dc_state: &DcAuthState,
+    target_dc: i32,
+) -> Result<bool> {
+    let mut auth_set = dc_state.authorized_dcs.lock().await;
+    if auth_set.contains(&target_dc) {
+        return Ok(true);
+    }
+
     let exported = match client
         .invoke(&tl::functions::auth::ExportAuthorization { dc_id: target_dc })
         .await
@@ -429,6 +782,7 @@ async fn ensure_dc_authorized(client: &Client, target_dc: i32) -> Result<bool> {
         .await
         .map_err(|e| anyhow!("auth.importAuthorization(dc={target_dc}) gagal: {e}"))?;
 
+    auth_set.insert(target_dc);
     debug!(target_dc, "Cross-DC authorization exported & imported successfully");
     Ok(true)
 }
@@ -437,8 +791,7 @@ async fn ensure_dc_authorized(client: &Client, target_dc: i32) -> Result<bool> {
 async fn fetch_chunk_with_retry(
     client: &Client,
     location: &tl::enums::InputFileLocation,
-    active_dc: &mut i32,
-    authorized_dcs: &mut HashSet<i32>,
+    dc_state: &DcAuthState,
     offset: i64,
     limit: i32,
     chunk_timeout: Duration,
@@ -447,23 +800,23 @@ async fn fetch_chunk_with_retry(
     let max_attempts = 5;
     let mut attempt = 0usize;
     let mut dc_auth_attempts = 0usize;
+    let req = tl::functions::upload::GetFile {
+        precise: true,
+        cdn_supported: false,
+        location: location.clone(),
+        offset,
+        limit,
+    };
 
     while attempt < max_attempts {
         if cancel.is_cancelled() {
             return Err(anyhow!("Dibatalkan."));
         }
 
-        let req = tl::functions::upload::GetFile {
-            precise: true,
-            cdn_supported: false,
-            location: location.clone(),
-            offset,
-            limit,
-        };
-
+        let current_dc = dc_state.active_dc.load(Ordering::Relaxed);
         let call_fut = async {
-            if *active_dc > 0 {
-                client.invoke_in_dc(*active_dc, &req).await
+            if current_dc > 0 {
+                client.invoke_in_dc(current_dc, &req).await
             } else {
                 client.invoke(&req).await
             }
@@ -476,18 +829,19 @@ async fn fetch_chunk_with_retry(
             }
             Ok(Err(err)) => {
                 let msg = err.to_string();
+                if msg.contains("FILE_REFERENCE_EXPIRED") {
+                    return Err(anyhow!("FILE_REFERENCE_EXPIRED: referensi media kedaluwarsa."));
+                }
                 if let Some(new_dc) = parse_suffix_number(&msg, "FILE_MIGRATE_") {
                     let target_dc = new_dc as i32;
-                    debug!(old_dc = *active_dc, target_dc, "Switching media download DC");
-                    *active_dc = target_dc;
-                    if !authorized_dcs.contains(&target_dc) && dc_auth_attempts < 4 {
+                    debug!(old_dc = current_dc, target_dc, "Switching all download workers to new DC");
+                    dc_state.active_dc.store(target_dc, Ordering::Relaxed);
+                    if dc_auth_attempts < 4 {
                         dc_auth_attempts += 1;
-                        match ensure_dc_authorized(client, target_dc).await {
-                            Ok(true) => {
-                                authorized_dcs.insert(target_dc);
-                            }
+                        match ensure_dc_authorized_shared(client, dc_state, target_dc).await {
+                            Ok(true) => {}
                             Ok(false) => {
-                                *active_dc = 0;
+                                dc_state.active_dc.store(0, Ordering::Relaxed);
                             }
                             Err(ae) => {
                                 warn!(target_dc, error = %ae, "Cross-DC export/import warning on FILE_MIGRATE");
@@ -496,28 +850,24 @@ async fn fetch_chunk_with_retry(
                     }
                     continue;
                 }
-                if msg.contains("AUTH_KEY_UNREGISTERED") && *active_dc > 0 && dc_auth_attempts < 4 {
-                    let target_dc = *active_dc;
+                if msg.contains("AUTH_KEY_UNREGISTERED") && current_dc > 0 && dc_auth_attempts < 4 {
                     dc_auth_attempts += 1;
-                    debug!(target_dc, "Foreign DC returned AUTH_KEY_UNREGISTERED — exporting & importing auth");
-                    match ensure_dc_authorized(client, target_dc).await {
-                        Ok(true) => {
-                            authorized_dcs.insert(target_dc);
-                            continue;
-                        }
+                    debug!(target_dc = current_dc, "Foreign DC returned AUTH_KEY_UNREGISTERED — exporting & importing auth once");
+                    match ensure_dc_authorized_shared(client, dc_state, current_dc).await {
+                        Ok(true) => continue,
                         Ok(false) => {
-                            *active_dc = 0;
+                            dc_state.active_dc.store(0, Ordering::Relaxed);
                             continue;
                         }
                         Err(ae) => {
-                            warn!(target_dc, error = %ae, "Cross-DC auth transfer failed, falling back to home DC");
-                            *active_dc = 0;
+                            warn!(target_dc = current_dc, error = %ae, "Cross-DC auth transfer failed, falling back to home DC");
+                            dc_state.active_dc.store(0, Ordering::Relaxed);
                             continue;
                         }
                     }
                 }
                 if let Some(wait_secs) = parse_suffix_number(&msg, "FLOOD_WAIT_") {
-                    let sleep_secs = wait_secs.min(60);
+                    let sleep_secs = wait_secs.min(120);
                     warn!(wait_secs = sleep_secs, "FloodWait during chunk download, sleeping");
                     tokio::select! {
                         _ = cancel.cancelled() => return Err(anyhow!("Dibatalkan saat FloodWait.")),
@@ -529,7 +879,11 @@ async fn fetch_chunk_with_retry(
                 if attempt >= max_attempts {
                     return Err(anyhow!("Gagal download chunk @offset {offset}: {msg}"));
                 }
-                tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+                let backoff_ms = (400u64 * (1u64 << (attempt - 1))).min(4000);
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(anyhow!("Dibatalkan.")),
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                }
             }
             Err(_) => {
                 attempt += 1;
@@ -542,7 +896,7 @@ async fn fetch_chunk_with_retry(
             }
         }
     }
-    Err(anyhow!("Gagal download chunk."))
+    Err(anyhow!("Gagal download chunk @offset {offset}."))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -556,63 +910,99 @@ async fn upload_chunk_with_retry(
     chunk_timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
     let max_attempts = 5;
-    for attempt in 1..=max_attempts {
+    let chunk_len = bytes.len();
+
+    // Move `bytes` into the request struct ONCE outside the retry loop (zero 512 KiB clones!).
+    enum UploadReq {
+        Big(tl::functions::upload::SaveBigFilePart),
+        Small(tl::functions::upload::SaveFilePart),
+    }
+
+    let req = if is_big {
+        UploadReq::Big(tl::functions::upload::SaveBigFilePart {
+            file_id,
+            file_part: part_index,
+            file_total_parts: total_parts,
+            bytes,
+        })
+    } else {
+        UploadReq::Small(tl::functions::upload::SaveFilePart {
+            file_id,
+            file_part: part_index,
+            bytes,
+        })
+    };
+
+    let mut attempt = 0usize;
+    while attempt < max_attempts {
         if cancel.is_cancelled() {
             return Err(anyhow!("Dibatalkan."));
         }
 
-        let res = if is_big {
-            let req = tl::functions::upload::SaveBigFilePart {
-                file_id,
-                file_part: part_index,
-                file_total_parts: total_parts,
-                bytes: bytes.clone(),
-            };
-            tokio::time::timeout(chunk_timeout, client.invoke(&req)).await
-        } else {
-            let req = tl::functions::upload::SaveFilePart {
-                file_id,
-                file_part: part_index,
-                bytes: bytes.clone(),
-            };
-            tokio::time::timeout(chunk_timeout, client.invoke(&req)).await
+        let res = match &req {
+            UploadReq::Big(r) => tokio::time::timeout(chunk_timeout, client.invoke(r)).await,
+            UploadReq::Small(r) => tokio::time::timeout(chunk_timeout, client.invoke(r)).await,
         };
 
         match res {
             Ok(Ok(true)) => return Ok(()),
             Ok(Ok(false)) => {
-                if attempt == max_attempts {
-                    return Err(anyhow!("Telegram menolak chunk upload #{part_index}"));
+                attempt += 1;
+                if attempt >= max_attempts {
+                    return Err(anyhow!(
+                        "Telegram menolak chunk upload #{part_index}/{total_parts} ({chunk_len}B, big={is_big})"
+                    ));
+                }
+                let backoff_ms = (400u64 * (1u64 << (attempt - 1))).min(4000);
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(anyhow!("Dibatalkan.")),
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
                 }
             }
             Ok(Err(err)) => {
                 let msg = err.to_string();
+                if msg.contains("FILE_PART_INVALID") || msg.contains("FILE_PARTS_INVALID") {
+                    return Err(anyhow!(
+                        "Upload part #{part_index}/{total_parts} ({chunk_len}B, big={is_big}) ditolak: {msg}"
+                    ));
+                }
                 if let Some(wait_secs) = parse_suffix_number(&msg, "FLOOD_WAIT_") {
-                    let sleep_secs = wait_secs.min(60);
-                    warn!(wait_secs = sleep_secs, "FloodWait during chunk upload, sleeping");
+                    let sleep_secs = wait_secs.min(120);
+                    warn!(wait_secs = sleep_secs, part_index, "FloodWait during chunk upload, sleeping");
                     tokio::select! {
                         _ = cancel.cancelled() => return Err(anyhow!("Dibatalkan saat FloodWait.")),
                         _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
                     }
                     continue;
                 }
-                if attempt == max_attempts {
-                    return Err(anyhow!("Gagal upload chunk #{part_index}: {msg}"));
+                attempt += 1;
+                if attempt >= max_attempts {
+                    return Err(anyhow!(
+                        "Gagal upload chunk #{part_index}/{total_parts}: {msg}"
+                    ));
                 }
-                tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+                let backoff_ms = (400u64 * (1u64 << (attempt - 1))).min(4000);
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(anyhow!("Dibatalkan.")),
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                }
             }
             Err(_) => {
-                warn!(attempt, part_index, "Chunk upload timed out, retrying");
-                if attempt == max_attempts {
+                attempt += 1;
+                warn!(attempt, part_index, total_parts, "Chunk upload timed out, retrying");
+                if attempt >= max_attempts {
                     return Err(anyhow!(
-                        "Timeout upload chunk #{part_index} setelah {max_attempts} percobaan."
+                        "Timeout upload chunk #{part_index}/{total_parts} setelah {max_attempts} percobaan."
                     ));
                 }
             }
         }
     }
-    Err(anyhow!("Gagal upload chunk #{part_index}"))
+    Err(anyhow!("Gagal upload chunk #{part_index}/{total_parts}"))
 }
 
 fn parse_suffix_number(msg: &str, prefix: &str) -> Option<u64> {

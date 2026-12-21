@@ -292,7 +292,7 @@ pub async fn cmd_copy(ctx: &CommandContext<'_>, to_saved: bool, media_group: boo
         }
     }
 
-    let res = if media_group {
+    let mut res = if media_group {
         execute_copy_media_group(
             ctx.mgr.copy_engine(),
             ctx.client,
@@ -320,6 +320,52 @@ pub async fn cmd_copy(ctx: &CommandContext<'_>, to_saved: bool, media_group: boo
         )
         .await
     };
+
+    // Automatic 1-time retry if Telegram expired the media `file_reference` during transfer
+    if let Err(ref e) = res {
+        if e.to_string().contains("FILE_REFERENCE_EXPIRED") {
+            if let Some(ref link) = parsed_link {
+                edit_status(
+                    ctx,
+                    reply_peer,
+                    &status_msg,
+                    "🔄 <code>Referensi media kedaluwarsa, memperbarui &amp; mencoba ulang...</code>",
+                )
+                .await;
+                if let Ok((fresh_peer, fresh_msg)) = fetch_message_from_link(ctx.client, link).await {
+                    let retry_task_id = format!("{task_id}-retry");
+                    res = if media_group {
+                        execute_copy_media_group(
+                            ctx.mgr.copy_engine(),
+                            ctx.client,
+                            fresh_peer,
+                            &fresh_msg,
+                            dest_peer,
+                            reply_to_id,
+                            Some(reply_peer),
+                            Some(&status_msg),
+                            &retry_task_id,
+                        )
+                        .await
+                    } else {
+                        execute_copy_message(
+                            ctx.mgr.copy_engine(),
+                            ctx.client,
+                            fresh_peer,
+                            &fresh_msg,
+                            dest_peer,
+                            reply_to_id,
+                            Some(reply_peer),
+                            Some(&status_msg),
+                            custom_thumb,
+                            &retry_task_id,
+                        )
+                        .await
+                    };
+                }
+            }
+        }
+    }
 
     match res {
         Ok(_) => {
