@@ -1308,60 +1308,357 @@ pub async fn cmd_bon(ctx: &CommandContext<'_>) {
     }
 }
 
-pub async fn cmd_tolink(ctx: &CommandContext<'_>) {
-    let Some(rep) = ctx.msg.get_reply().await.ok().flatten() else {
-        ctx.reply_html("Usage: balas ke foto/file lalu ketik <code>.tolink</code>")
-            .await;
-        return;
+fn detect_media_filename_and_mime(msg: &Message) -> (String, String) {
+    if let tl::enums::Message::Message(m) = &msg.raw {
+        match &m.media {
+            Some(tl::enums::MessageMedia::Photo(_)) => {
+                return ("image.jpg".to_string(), "image/jpeg".to_string());
+            }
+            Some(tl::enums::MessageMedia::Document(md)) => {
+                if let Some(tl::enums::Document::Document(doc)) = &md.document {
+                    let mime = if doc.mime_type.trim().is_empty() {
+                        "application/octet-stream".to_string()
+                    } else {
+                        doc.mime_type.clone()
+                    };
+                    for attr in &doc.attributes {
+                        if let tl::enums::DocumentAttribute::Filename(f) = attr {
+                            if !f.file_name.trim().is_empty() {
+                                return (f.file_name.trim().to_string(), mime);
+                            }
+                        }
+                    }
+                    let ext = match mime.as_str() {
+                        "image/jpeg" | "image/jpg" => "jpg",
+                        "image/png" => "png",
+                        "image/webp" => "webp",
+                        "image/gif" => "gif",
+                        "video/mp4" => "mp4",
+                        "video/webm" => "webm",
+                        "audio/mpeg" => "mp3",
+                        "audio/ogg" => "ogg",
+                        "application/pdf" => "pdf",
+                        "application/zip" => "zip",
+                        _ => mime
+                            .split('/')
+                            .nth(1)
+                            .and_then(|s| s.split(';').next())
+                            .filter(|s| !s.is_empty() && s.len() <= 8)
+                            .unwrap_or("bin"),
+                    };
+                    return (format!("media.{ext}"), mime);
+                }
+            }
+            _ => {}
+        }
+    }
+    ("upload.jpg".to_string(), "image/jpeg".to_string())
+}
+
+fn normalize_tmpfiles_direct_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if let Some(rest) = trimmed.strip_prefix("https://tmpfiles.org/") {
+        if !rest.starts_with("dl/") {
+            return format!("https://tmpfiles.org/dl/{rest}");
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("http://tmpfiles.org/") {
+        if !rest.starts_with("dl/") {
+            return format!("https://tmpfiles.org/dl/{rest}");
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Multi-host anonymous media-to-direct-link uploader (Telegraph upload replacement).
+/// Cascade: ImgBB (optional via `IMGBB_API_KEY`) -> Catbox.moe -> Qu.ax -> Litterbox (72h) -> Tmpfiles.org.
+pub async fn upload_bytes_to_public_link(
+    http: &reqwest::Client,
+    bytes: &[u8],
+    file_name: &str,
+    mime_type: &str,
+) -> anyhow::Result<(String, &'static str)> {
+    let mut errors: Vec<String> = Vec::new();
+
+    // 0. Optional ImgBB (permanent image host if IMGBB_API_KEY is configured)
+    if mime_type.starts_with("image/") {
+        if let Ok(api_key) = std::env::var("IMGBB_API_KEY") {
+            let key = api_key.trim();
+            if !key.is_empty() {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                let form = reqwest::multipart::Form::new()
+                    .text("key", key.to_string())
+                    .text("image", b64);
+                match http
+                    .post("https://api.imgbb.com/1/upload")
+                    .multipart(form)
+                    .timeout(Duration::from_secs(25))
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => {
+                        if let Ok(v) = r.json::<Value>().await {
+                            if let Some(url) = v
+                                .pointer("/data/url")
+                                .and_then(|u| u.as_str())
+                                .filter(|u| u.starts_with("http"))
+                            {
+                                return Ok((url.to_string(), "ImgBB"));
+                            }
+                        }
+                        errors.push("ImgBB: respons JSON tidak valid".to_string());
+                    }
+                    Ok(r) => errors.push(format!("ImgBB: HTTP {}", r.status())),
+                    Err(e) => errors.push(format!("ImgBB: {e}")),
+                }
+            }
+        }
+    }
+
+    // 1. Catbox.moe (permanent direct link, up to 200 MB)
+    {
+        let part = reqwest::multipart::Part::bytes(bytes.to_vec())
+            .file_name(file_name.to_string())
+            .mime_str(mime_type)
+            .unwrap_or_else(|_| {
+                reqwest::multipart::Part::bytes(bytes.to_vec()).file_name(file_name.to_string())
+            });
+        let form = reqwest::multipart::Form::new()
+            .text("reqtype", "fileupload")
+            .part("fileToUpload", part);
+        match http
+            .post("https://catbox.moe/user/api.php")
+            .multipart(form)
+            .timeout(Duration::from_secs(25))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                if let Ok(txt) = r.text().await {
+                    let clean = txt.trim();
+                    if clean.starts_with("http://") || clean.starts_with("https://") {
+                        return Ok((clean.to_string(), "Catbox"));
+                    }
+                    errors.push(format!("Catbox: respons tak terduga ({clean})"));
+                }
+            }
+            Ok(r) => errors.push(format!("Catbox: HTTP {}", r.status())),
+            Err(e) => errors.push(format!("Catbox: {e}")),
+        }
+    }
+
+    // 2. Qu.ax (permanent direct link, fast CDN)
+    {
+        let part = reqwest::multipart::Part::bytes(bytes.to_vec())
+            .file_name(file_name.to_string())
+            .mime_str(mime_type)
+            .unwrap_or_else(|_| {
+                reqwest::multipart::Part::bytes(bytes.to_vec()).file_name(file_name.to_string())
+            });
+        let form = reqwest::multipart::Form::new().part("files[]", part);
+        match http
+            .post("https://qu.ax/upload.php")
+            .multipart(form)
+            .timeout(Duration::from_secs(25))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                if let Ok(v) = r.json::<Value>().await {
+                    if let Some(url) = v
+                        .pointer("/files/0/url")
+                        .and_then(|u| u.as_str())
+                        .filter(|u| u.starts_with("http"))
+                    {
+                        return Ok((url.to_string(), "Qu.ax"));
+                    }
+                }
+                errors.push("Qu.ax: respons JSON tidak valid".to_string());
+            }
+            Ok(r) => errors.push(format!("Qu.ax: HTTP {}", r.status())),
+            Err(e) => errors.push(format!("Qu.ax: {e}")),
+        }
+    }
+
+    // 3. Litterbox (Catbox mirror, 72h direct link)
+    {
+        let part = reqwest::multipart::Part::bytes(bytes.to_vec())
+            .file_name(file_name.to_string())
+            .mime_str(mime_type)
+            .unwrap_or_else(|_| {
+                reqwest::multipart::Part::bytes(bytes.to_vec()).file_name(file_name.to_string())
+            });
+        let form = reqwest::multipart::Form::new()
+            .text("reqtype", "fileupload")
+            .text("time", "72h")
+            .part("fileToUpload", part);
+        match http
+            .post("https://litterbox.catbox.moe/resources/internals/api.php")
+            .multipart(form)
+            .timeout(Duration::from_secs(25))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                if let Ok(txt) = r.text().await {
+                    let clean = txt.trim();
+                    if clean.starts_with("http://") || clean.starts_with("https://") {
+                        return Ok((clean.to_string(), "Litterbox (72h)"));
+                    }
+                    errors.push(format!("Litterbox: respons tak terduga ({clean})"));
+                }
+            }
+            Ok(r) => errors.push(format!("Litterbox: HTTP {}", r.status())),
+            Err(e) => errors.push(format!("Litterbox: {e}")),
+        }
+    }
+
+    // 4. Tmpfiles.org (direct link via /dl/)
+    {
+        let part = reqwest::multipart::Part::bytes(bytes.to_vec())
+            .file_name(file_name.to_string())
+            .mime_str(mime_type)
+            .unwrap_or_else(|_| {
+                reqwest::multipart::Part::bytes(bytes.to_vec()).file_name(file_name.to_string())
+            });
+        let form = reqwest::multipart::Form::new().part("file", part);
+        match http
+            .post("https://tmpfiles.org/api/v1/upload")
+            .multipart(form)
+            .timeout(Duration::from_secs(25))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                if let Ok(v) = r.json::<Value>().await {
+                    if let Some(raw_url) = v
+                        .pointer("/data/url")
+                        .and_then(|u| u.as_str())
+                        .filter(|u| u.starts_with("http"))
+                    {
+                        return Ok((normalize_tmpfiles_direct_url(raw_url), "Tmpfiles"));
+                    }
+                }
+                errors.push("Tmpfiles: respons JSON tidak valid".to_string());
+            }
+            Ok(r) => errors.push(format!("Tmpfiles: HTTP {}", r.status())),
+            Err(e) => errors.push(format!("Tmpfiles: {e}")),
+        }
+    }
+
+    tracing::warn!(errors = ?errors, "All media upload hosts failed");
+    anyhow::bail!("Semua server upload sedang gagal/ sibuk. Coba lagi sebentar.");
+}
+
+/// Shared handler for `.tolink` and `.tgm` (when replying to or captioning a photo/video/sticker/file).
+pub async fn upload_message_media_to_link(ctx: &CommandContext<'_>, target: &Message) {
+    let chat = ctx.current_peer_ref().await;
+    let status = if let Some(peer) = chat {
+        match ctx
+            .client
+            .send_message(
+                peer,
+                InputMessage::new()
+                    .html("🌐 <code>Mengunggah media ke link publik...</code>")
+                    .reply_to(Some(ctx.msg.id())),
+            )
+            .await
+        {
+            Ok(m) => Some(m),
+            Err(_) => ctx
+                .client
+                .send_message(
+                    peer,
+                    InputMessage::new().html("🌐 <code>Mengunggah media ke link publik...</code>"),
+                )
+                .await
+                .ok(),
+        }
+    } else {
+        ctx.msg
+            .reply(InputMessage::new().html("🌐 <code>Mengunggah media ke link publik...</code>"))
+            .await
+            .ok()
     };
-    let Ok(status) = ctx.msg.reply(InputMessage::new().html("🌐 <code>Mengunggah ke link publik...</code>")).await else {
-        return;
+
+    let edit_or_reply = |html: String| async {
+        if let (Some(peer), Some(st)) = (chat, status.as_ref()) {
+            if ctx
+                .client
+                .edit_message(peer, st.id(), InputMessage::new().html(&html))
+                .await
+                .is_ok()
+            {
+                return;
+            }
+        }
+        if let Some(st) = status.as_ref() {
+            if st.edit(InputMessage::new().html(&html)).await.is_ok() {
+                return;
+            }
+        }
+        ctx.reply_html(html).await;
     };
-    let src = match download_replied_media(&rep, ".jpg", MAX_TOLINK_BYTES).await {
+
+    let (file_name, mime_type) = detect_media_filename_and_mime(target);
+    let suffix = file_name
+        .rsplit_once('.')
+        .map(|(_, ext)| format!(".{ext}"))
+        .unwrap_or_else(|| ".bin".to_string());
+
+    let src = match download_replied_media(target, &suffix, MAX_TOLINK_BYTES).await {
         Ok(f) => f,
         Err(e) => {
-            let _ = status.edit(InputMessage::new().html(format!("❌ <code>{}</code>", escape_html(&e.to_string())))).await;
+            edit_or_reply(format!("❌ <code>{}</code>", escape_html(&e.to_string()))).await;
             return;
         }
     };
     let Ok(bytes) = tokio::fs::read(src.path()).await else {
-        let _ = status.edit(InputMessage::new().html("❌ Gagal membaca file media.")).await;
+        edit_or_reply("❌ Gagal membaca file media.".to_string()).await;
         return;
     };
-    let form = reqwest::multipart::Form::new()
-        .text("reqtype", "fileupload")
-        .part(
-            "fileToUpload",
-            reqwest::multipart::Part::bytes(bytes).file_name("upload.jpg"),
-        );
+    if bytes.is_empty() {
+        edit_or_reply("❌ File media kosong.".to_string()).await;
+        return;
+    }
 
-    let http = ctx.mgr.http();
-    match http
-        .post("https://catbox.moe/user/api.php")
-        .multipart(form)
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => {
-            if let Ok(url) = r.text().await {
-                let clean = url.trim();
-                if ctx.send_inline_bot_query(&format!("tg_m {clean}")).await {
-                    let _ = status.delete().await;
-                    return;
+    match upload_bytes_to_public_link(ctx.mgr.http(), &bytes, &file_name, &mime_type).await {
+        Ok((url, host)) => {
+            if ctx.send_inline_bot_query_reply(&format!("tg_m {url}")).await {
+                if let (Some(peer), Some(st)) = (chat, status.as_ref()) {
+                    let _ = ctx.client.delete_messages(peer, &[st.id()]).await;
+                } else if let Some(st) = status.as_ref() {
+                    let _ = st.delete().await;
                 }
-                let _ = status
-                    .edit(InputMessage::new().html(format!(
-                        "🔗 <b>Direct Media Link:</b>\n<code>{}</code>",
-                        escape_html(clean)
-                    )))
-                    .await;
                 return;
             }
+            let safe_url = escape_html(&url);
+            edit_or_reply(format!(
+                "✅ <b>Berhasil diunggah!</b>\n\
+                 • <b>Server:</b> <code>{host}</code>\n\
+                 • <b>Link:</b> <code>{safe_url}</code>\n\
+                 • <a href=\"{safe_url}\">🌐 Buka Link</a>"
+            ))
+            .await;
         }
-        _ => {}
+        Err(e) => {
+            edit_or_reply(format!("❌ <code>{}</code>", escape_html(&e.to_string()))).await;
+        }
     }
-    let _ = status.edit(InputMessage::new().html("❌ Gagal mengunggah media ke server host.")).await;
+}
+
+pub async fn cmd_tolink(ctx: &CommandContext<'_>) {
+    if let Some(rep) = ctx.msg.get_reply().await.ok().flatten() {
+        if rep.media().is_some() {
+            upload_message_media_to_link(ctx, &rep).await;
+            return;
+        }
+    }
+    if ctx.msg.media().is_some() {
+        upload_message_media_to_link(ctx, ctx.msg).await;
+        return;
+    }
+    ctx.reply_html("Usage: balas ke foto/video/stiker/file lalu ketik <code>.tolink</code> (atau <code>.tgm</code>).")
+        .await;
 }
 
 pub async fn cmd_totext(ctx: &CommandContext<'_>) {

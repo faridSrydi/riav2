@@ -604,81 +604,200 @@ pub async fn cmd_adzan(ctx: &CommandContext<'_>) {
     .await;
 }
 
-// ==================== TELEGRAPH INSTANT PAGE (.tgm) ====================
+// ==================== IMAGE/MEDIA & TEXT TO LINK (.tgm) ====================
 
-pub async fn cmd_telegraph(ctx: &CommandContext<'_>) {
-    let text = if let Some(rep) = ctx.msg.get_reply().await.ok().flatten() {
-        rep.text().to_string()
-    } else if !ctx.cmd.args_raw.is_empty() {
-        ctx.cmd.args_raw.clone()
-    } else {
-        ctx.reply_html("Usage: balas ke pesan teks lalu ketik <code>.tgm</code>.")
-            .await;
-        return;
-    };
-
-    let Ok(status) = ctx
-        .msg
-        .reply(InputMessage::new().html("🌐 <code>Mengunggah ke Telegraph...</code>"))
-        .await
-    else {
-        return;
-    };
-
-    let http = ctx.mgr.http();
-    let acc = http
+async fn publish_text_to_public_link(
+    http: &reqwest::Client,
+    text: &str,
+    short_name: &str,
+    author_name: &str,
+    title: &str,
+) -> Option<(String, &'static str)> {
+    // 1. Telegraph Instant Page (still works for text articles)
+    if let Ok(acc_res) = http
         .post("https://api.telegra.ph/createAccount")
-        .form(&[("short_name", "riav2"), ("author_name", "Riaa Userbot v2")])
+        .form(&[("short_name", short_name), ("author_name", author_name)])
         .timeout(Duration::from_secs(10))
         .send()
-        .await;
-
-    let token = match acc {
-        Ok(r) => r
+        .await
+    {
+        if let Some(access_token) = acc_res
             .json::<Value>()
             .await
             .ok()
-            .and_then(|v| v.pointer("/result/access_token").and_then(|s| s.as_str()).map(String::from)),
-        Err(_) => None,
-    };
-
-    let Some(access_token) = token else {
-        let _ = status
-            .edit(InputMessage::new().html("❌ Gagal membuat akun Telegraph."))
-            .await;
-        return;
-    };
-
-    let content_json = serde_json::json!([{"tag": "p", "children": [text]}]).to_string();
-    let page_res = http
-        .post("https://api.telegra.ph/createPage")
-        .form(&[
-            ("access_token", access_token.as_str()),
-            ("title", "Riaa Userbot Note"),
-            ("content", content_json.as_str()),
-            ("return_content", "false"),
-        ])
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await;
-
-    if let Ok(r) = page_res {
-        if let Ok(v) = r.json::<Value>().await {
-            if let Some(url) = v.pointer("/result/url").and_then(|u| u.as_str()) {
-                if ctx.send_inline_bot_query(&format!("tg_m {url}")).await {
-                    let _ = status.delete().await;
-                    return;
+            .and_then(|v| {
+                v.pointer("/result/access_token")
+                    .and_then(|s| s.as_str())
+                    .map(String::from)
+            })
+        {
+            let content_json = serde_json::json!([{"tag": "p", "children": [text]}]).to_string();
+            if let Ok(page_res) = http
+                .post("https://api.telegra.ph/createPage")
+                .form(&[
+                    ("access_token", access_token.as_str()),
+                    ("title", title),
+                    ("content", content_json.as_str()),
+                    ("return_content", "false"),
+                ])
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                if let Ok(v) = page_res.json::<Value>().await {
+                    if let Some(url) = v
+                        .pointer("/result/url")
+                        .and_then(|u| u.as_str())
+                        .filter(|u| u.starts_with("http"))
+                    {
+                        return Some((url.to_string(), "Telegraph"));
+                    }
                 }
-                let _ = status
-                    .edit(InputMessage::new().html(format!("✅ <b>Telegraph URL:</b>\n{url}")))
-                    .await;
-                return;
             }
         }
     }
-    let _ = status
-        .edit(InputMessage::new().html("❌ Gagal membuat halaman Telegraph."))
+
+    // 2. Fallback: paste.rs (instant permanent text paste)
+    if let Ok(resp) = http
+        .post("https://paste.rs/")
+        .body(text.to_string())
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(url) = resp.text().await {
+                let clean = url.trim();
+                if clean.starts_with("http://") || clean.starts_with("https://") {
+                    return Some((clean.to_string(), "Paste.rs"));
+                }
+            }
+        }
+    }
+
+    // 3. Fallback: dpaste.org
+    if let Ok(resp) = http
+        .post("https://dpaste.org/api/")
+        .form(&[("content", text), ("format", "url")])
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(url) = resp.text().await {
+                let clean = url.trim();
+                if clean.starts_with("http://") || clean.starts_with("https://") {
+                    return Some((clean.to_string(), "dpaste"));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+pub async fn cmd_telegraph(ctx: &CommandContext<'_>) {
+    let replied = ctx.msg.get_reply().await.ok().flatten();
+
+    // 1. Media / Image to Direct Link (Catbox -> Qu.ax -> Litterbox -> Tmpfiles cascade!)
+    if let Some(ref rep) = replied {
+        if rep.media().is_some() {
+            crate::plugins::media_edit::upload_message_media_to_link(ctx, rep).await;
+            return;
+        }
+    }
+    if ctx.msg.media().is_some() {
+        crate::plugins::media_edit::upload_message_media_to_link(ctx, ctx.msg).await;
+        return;
+    }
+
+    // 2. Text to Public Page Link (Telegraph -> Paste.rs -> dpaste cascade!)
+    let text = if let Some(rep) = replied {
+        rep.text().trim().to_string()
+    } else if !ctx.cmd.args_raw.trim().is_empty() {
+        ctx.cmd.args_raw.trim().to_string()
+    } else {
+        ctx.reply_html(
+            "Usage: balas ke <b>foto/video/stiker/file</b> atau <b>teks</b> lalu ketik <code>.tgm</code>.",
+        )
         .await;
+        return;
+    };
+
+    if text.is_empty() {
+        ctx.reply_html(
+            "Usage: balas ke <b>foto/video/stiker/file</b> atau <b>teks</b> lalu ketik <code>.tgm</code>.",
+        )
+        .await;
+        return;
+    }
+
+    let chat = ctx.current_peer_ref().await;
+    let status = if let Some(peer) = chat {
+        ctx.client
+            .send_message(
+                peer,
+                InputMessage::new()
+                    .html("🌐 <code>Mengunggah teks ke link publik...</code>")
+                    .reply_to(Some(ctx.msg.id())),
+            )
+            .await
+            .ok()
+    } else {
+        ctx.msg
+            .reply(InputMessage::new().html("🌐 <code>Mengunggah teks ke link publik...</code>"))
+            .await
+            .ok()
+    };
+
+    let edit_or_reply = |html: String| async {
+        if let (Some(peer), Some(st)) = (chat, status.as_ref()) {
+            if ctx
+                .client
+                .edit_message(peer, st.id(), InputMessage::new().html(&html))
+                .await
+                .is_ok()
+            {
+                return;
+            }
+        }
+        if let Some(st) = status.as_ref() {
+            if st.edit(InputMessage::new().html(&html)).await.is_ok() {
+                return;
+            }
+        }
+        ctx.reply_html(html).await;
+    };
+
+    if let Some((url, host)) = publish_text_to_public_link(
+        ctx.mgr.http(),
+        &text,
+        "riav2",
+        "Riaa Userbot v2",
+        "Riaa Userbot Note",
+    )
+    .await
+    {
+        if ctx.send_inline_bot_query_reply(&format!("tg_m {url}")).await {
+            if let (Some(peer), Some(st)) = (chat, status.as_ref()) {
+                let _ = ctx.client.delete_messages(peer, &[st.id()]).await;
+            } else if let Some(st) = status.as_ref() {
+                let _ = st.delete().await;
+            }
+            return;
+        }
+        let safe_url = escape_html(&url);
+        edit_or_reply(format!(
+            "✅ <b>Berhasil diunggah!</b>\n\
+             • <b>Server:</b> <code>{host}</code>\n\
+             • <b>Link:</b> <code>{safe_url}</code>\n\
+             • <a href=\"{safe_url}\">🌐 Buka Link</a>"
+        ))
+        .await;
+        return;
+    }
+
+    edit_or_reply("❌ Gagal mengunggah teks ke server publik. Coba lagi sebentar.".to_string()).await;
 }
 
 // ==================== AI ASSISTANT (.ai / .ask / .openai) ====================

@@ -423,8 +423,8 @@ pub const HELP_MODULES: &[HelpModule] = &[
             • <code>.scopy</code> {story_link} (pro) — Salin Telegram Story.\n\
             • <code>.send</code> / <code>.sendme</code> {reply} — Salin media reply / timer.\n\
             • <code>.cancelcopy</code> {task_id} — Batalkan transfer aktif.\n\
-            • <code>.tgm</code> {text/reply} — Upload teks ke Telegraph.\n\
-            • <code>.tolink</code> {reply media} — Upload media jadi direct link.",
+            • <code>.tgm</code> {reply media/teks} — Upload foto/media jadi direct link (atau teks ke halaman publik).\n\
+            • <code>.tolink</code> {reply media} — Upload foto/video/file jadi direct link.",
     },
     HelpModule {
         slug: "translator",
