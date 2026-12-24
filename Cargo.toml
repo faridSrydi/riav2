@@ -28,6 +28,7 @@ dashmap = "6.1"
 grammers-client = { version = "0.12.0", features = ["html"] }
 grammers-session = { version = "0.12.0", default-features = false }
 grammers-mtsender = "0.12.0"
+grammers-mtproto = "0.12.0"
 grammers-tl-types = "0.12.0"
 
 # Web framework & HTTP

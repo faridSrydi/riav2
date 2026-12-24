@@ -1,7 +1,7 @@
 use crate::plugins::CommandContext;
 use cilik_copy::{
-    execute_copy_media_group, execute_copy_message, execute_copy_range, execute_copy_story,
-    fetch_message_from_link, TelegramLink,
+    execute_copy_media_group, execute_copy_message, execute_copy_story,
+    fetch_message_from_link_cached, TelegramLink,
 };
 use grammers_client::message::{InputMessage, Message};
 use grammers_session::types::{PeerAuth, PeerId, PeerRef};
@@ -73,7 +73,7 @@ async fn delete_status(ctx: &CommandContext<'_>, peer: PeerRef, status_msg: &Mes
     let _ = status_msg.delete().await;
 }
 
-/// `.copy <link>`, `.copyme <link>`, `.mcopy <link> [jumlah] [me]` (Pro)
+/// `.copy <link>`, `.copyme <link>`, `.mcopy <link> [me]` (Pro — salin 1 Album / Media Group penuh)
 /// Also works by replying directly to a restricted media/message or a message containing a Telegram link!
 pub async fn cmd_copy(ctx: &CommandContext<'_>, to_saved: bool, media_group: bool) {
     if media_group && !ctx.require_pro().await {
@@ -87,26 +87,20 @@ pub async fn cmd_copy(ctx: &CommandContext<'_>, to_saved: bool, media_group: boo
 
     let p = escape_html(&ctx.cmd.prefix);
     let replied_msg = ctx.msg.get_reply().await.ok().flatten();
+    let media_ctx = ctx.mgr.copy_engine().media_client(ctx.user_id);
 
-    // Check optional destination override ("me" / "saved") and optional batch count for .mcopy
+    // Optional destination override ("me" / "saved")
     let mut save_to_me = to_saved;
-    let mut batch_count: Option<usize> = None;
     let mut link_arg: Option<String> = None;
 
     for (idx, raw_arg) in ctx.cmd.args.iter().enumerate() {
         let lower = raw_arg.to_ascii_lowercase();
-        if idx == 0 && (raw_arg.contains("t.me/") || raw_arg.contains("telegram.me/")) {
-            link_arg = Some(raw_arg.clone());
-        } else if lower == "me" || lower == "saved" {
-            save_to_me = true;
-        } else if media_group && batch_count.is_none() {
-            if let Ok(n) = raw_arg.parse::<usize>() {
-                if n >= 2 {
-                    batch_count = Some(n.clamp(2, 20));
-                }
-            } else if idx == 0 {
+        if raw_arg.contains("t.me/") || raw_arg.contains("telegram.me/") {
+            if link_arg.is_none() {
                 link_arg = Some(raw_arg.clone());
             }
+        } else if lower == "me" || lower == "saved" {
+            save_to_me = true;
         } else if idx == 0 {
             link_arg = Some(raw_arg.clone());
         }
@@ -127,10 +121,8 @@ pub async fn cmd_copy(ctx: &CommandContext<'_>, to_saved: bool, media_group: boo
     if link_arg.is_none() && !direct_replied_source {
         if media_group {
             ctx.reply_html(format!(
-                "<b>Berikan Link Telegram atau reply pesan!</b>\n\
-                 • Album penuh: <code>{p}mcopy https://t.me/c/12345/67</code>\n\
-                 • Batch (2–20 pesan): <code>{p}mcopy https://t.me/c/12345/67 5</code>\n\
-                 • Simpan ke Saved Messages: tambah <code>me</code> di akhir"
+                "<b>Berikan Link Telegram atau reply album!</b>\n\
+                 Contoh: <code>{p}mcopy https://t.me/c/12345/67</code>"
             ))
             .await;
         } else {
@@ -163,12 +155,10 @@ pub async fn cmd_copy(ctx: &CommandContext<'_>, to_saved: bool, media_group: boo
     }
 
     let task_id = format!("{}-{}", ctx.user_id, ctx.msg.id());
-    let mode_label = if let Some(n) = batch_count {
-        format!("Batch Copy ({n} pesan)...")
-    } else if media_group {
-        "Copying Album...".to_string()
+    let mode_label = if media_group {
+        "Copying Album..."
     } else {
-        "Copying...".to_string()
+        "Copying..."
     };
 
     let Some(status_msg) = send_status(
@@ -188,9 +178,14 @@ pub async fn cmd_copy(ctx: &CommandContext<'_>, to_saved: bool, media_group: boo
     } else {
         reply_peer
     };
+    let reply_to_id = if save_to_me {
+        None
+    } else {
+        replied_msg.as_ref().map(|m| m.id())
+    };
 
     let (source_peer, source_msg) = if let Some(ref link) = parsed_link {
-        match fetch_message_from_link(ctx.client, link).await {
+        match fetch_message_from_link_cached(ctx.client, media_ctx.as_ref(), link).await {
             Ok(res) => res,
             Err(e) => {
                 edit_status(
@@ -222,86 +217,19 @@ pub async fn cmd_copy(ctx: &CommandContext<'_>, to_saved: bool, media_group: boo
     } else {
         None
     };
-    let reply_to_id = if save_to_me {
-        None
-    } else {
-        replied_msg.as_ref().map(|m| m.id())
-    };
-
-    // Batch range copy mode (`.mcopy <link> <2..=20>`)
-    if media_group {
-        if let Some(count) = batch_count {
-            match execute_copy_range(
-                ctx.mgr.copy_engine(),
-                ctx.client,
-                source_peer,
-                source_msg.id(),
-                count,
-                dest_peer,
-                reply_to_id,
-                Some(reply_peer),
-                Some(&status_msg),
-                &task_id,
-            )
-            .await
-            {
-                Ok((ok_count, fail_count)) => {
-                    let fail_note = if fail_count > 0 {
-                        format!(" | Gagal: <code>{fail_count}</code>")
-                    } else {
-                        String::new()
-                    };
-                    if save_to_me {
-                        edit_status(
-                            ctx,
-                            reply_peer,
-                            &status_msg,
-                            &format!(
-                                "✅ <b>Batch copy selesai!</b>\nBerhasil: <code>{ok_count}</code>{fail_note}\nCek <a href=\"tg://openmessage?user_id={}\">Saved Messages</a>.",
-                                ctx.user_id
-                            ),
-                        )
-                        .await;
-                    } else {
-                        edit_status(
-                            ctx,
-                            reply_peer,
-                            &status_msg,
-                            &format!(
-                                "✅ <b>Batch copy selesai!</b> Berhasil: <code>{ok_count}</code>{fail_note}"
-                            ),
-                        )
-                        .await;
-                    }
-                }
-                Err(e) => {
-                    warn!(task_id, error = %e, "Batch copy command failed");
-                    edit_status(
-                        ctx,
-                        reply_peer,
-                        &status_msg,
-                        &format!(
-                            "❌ <b>Gagal batch copy:</b> <code>{}</code>",
-                            escape_html(&e.to_string())
-                        ),
-                    )
-                    .await;
-                }
-            }
-            return;
-        }
-    }
 
     let mut res = if media_group {
         execute_copy_media_group(
             ctx.mgr.copy_engine(),
             ctx.client,
+            media_ctx.clone(),
             source_peer,
             &source_msg,
             dest_peer,
             reply_to_id,
             Some(reply_peer),
             Some(&status_msg),
+            custom_thumb,
             &task_id,
         )
         .await
@@ -309,6 +237,7 @@ pub async fn cmd_copy(ctx: &CommandContext<'_>, to_saved: bool, media_group: boo
         execute_copy_message(
             ctx.mgr.copy_engine(),
             ctx.client,
+            media_ctx.clone(),
             source_peer,
             &source_msg,
             dest_peer,
@@ -321,9 +250,9 @@ pub async fn cmd_copy(ctx: &CommandContext<'_>, to_saved: bool, media_group: boo
         .await
     };
 
-    // Automatic 1-time retry if Telegram expired the media `file_reference` during transfer
+    // Outer safety-net retry if Telegram expired `file_reference` outside the chunk download stream
     if let Err(ref e) = res {
-        if e.to_string().contains("FILE_REFERENCE_EXPIRED") {
+        if e.to_string().contains("FILE_REFERENCE") {
             if let Some(ref link) = parsed_link {
                 edit_status(
                     ctx,
@@ -332,18 +261,22 @@ pub async fn cmd_copy(ctx: &CommandContext<'_>, to_saved: bool, media_group: boo
                     "🔄 <code>Referensi media kedaluwarsa, memperbarui &amp; mencoba ulang...</code>",
                 )
                 .await;
-                if let Ok((fresh_peer, fresh_msg)) = fetch_message_from_link(ctx.client, link).await {
+                if let Ok((fresh_peer, fresh_msg)) =
+                    fetch_message_from_link_cached(ctx.client, media_ctx.as_ref(), link).await
+                {
                     let retry_task_id = format!("{task_id}-retry");
                     res = if media_group {
                         execute_copy_media_group(
                             ctx.mgr.copy_engine(),
                             ctx.client,
+                            media_ctx.clone(),
                             fresh_peer,
                             &fresh_msg,
                             dest_peer,
                             reply_to_id,
                             Some(reply_peer),
                             Some(&status_msg),
+                            custom_thumb,
                             &retry_task_id,
                         )
                         .await
@@ -351,6 +284,7 @@ pub async fn cmd_copy(ctx: &CommandContext<'_>, to_saved: bool, media_group: boo
                         execute_copy_message(
                             ctx.mgr.copy_engine(),
                             ctx.client,
+                            media_ctx.clone(),
                             fresh_peer,
                             &fresh_msg,
                             dest_peer,
@@ -453,9 +387,11 @@ pub async fn cmd_scopy(ctx: &CommandContext<'_>) {
         return;
     };
 
+    let media_ctx = ctx.mgr.copy_engine().media_client(ctx.user_id);
     match execute_copy_story(
         ctx.mgr.copy_engine(),
         ctx.client,
+        media_ctx,
         &username,
         story_id,
         dest_peer,
@@ -533,9 +469,11 @@ pub async fn cmd_send(ctx: &CommandContext<'_>, to_saved: bool) {
     };
 
     let task_id = format!("send-{}-{}", ctx.user_id, ctx.msg.id());
+    let media_ctx = ctx.mgr.copy_engine().media_client(ctx.user_id);
     match execute_copy_message(
         ctx.mgr.copy_engine(),
         ctx.client,
+        media_ctx,
         source_peer,
         &replied,
         dest_peer,

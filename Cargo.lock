@@ -396,6 +396,8 @@ dependencies = [
  "anyhow",
  "dashmap",
  "grammers-client",
+ "grammers-mtproto",
+ "grammers-mtsender",
  "grammers-session",
  "grammers-tl-types",
  "rand 0.9.5",

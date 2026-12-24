@@ -106,18 +106,18 @@ impl AppConfig {
         let vc_sidecar_url = optional_env("VC_SIDECAR_URL", "http://127.0.0.1:9002");
         let vc_sidecar_token = required_env("VC_SIDECAR_TOKEN")?;
 
-        let copy_max_concurrent: usize = optional_env("COPY_MAX_CONCURRENT", "6")
+        let copy_max_concurrent: usize = optional_env("COPY_MAX_CONCURRENT", "8")
             .parse()
-            .unwrap_or(6)
+            .unwrap_or(8)
             .max(1);
-        let copy_max_file_mb: u64 = optional_env("COPY_MAX_FILE_MB", "2048")
+        let copy_max_file_mb: u64 = optional_env("COPY_MAX_FILE_MB", "4096")
             .parse()
-            .unwrap_or(2048)
+            .unwrap_or(4096)
             .max(10);
-        let copy_chunk_timeout_secs: u64 = optional_env("COPY_CHUNK_TIMEOUT_SECS", "30")
+        let copy_chunk_timeout_secs: u64 = optional_env("COPY_CHUNK_TIMEOUT_SECS", "75")
             .parse()
-            .unwrap_or(30)
-            .max(5);
+            .unwrap_or(75)
+            .max(15);
         let ffmpeg_max_concurrent: usize = optional_env("FFMPEG_MAX_CONCURRENT", "3")
             .parse()
             .unwrap_or(3)

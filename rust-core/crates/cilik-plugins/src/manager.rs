@@ -652,6 +652,8 @@ impl ClientManager {
         });
         self.prefixes.insert(uid, user_prefixes);
         self.hot_cache.load_user(&self.db, uid).await;
+        self.copy_engine
+            .register_media_client(uid, Arc::clone(&session), api_id);
         let _ = self.db.add_active_client(uid).await;
 
         // Pre-warm grammers MemorySession peer cache (top 60 recent PMs/groups/channels)
@@ -828,6 +830,7 @@ impl ClientManager {
     pub async fn hot_remove_client(&self, user_id: i64) {
         if let Some((_, running)) = self.clients.remove(&user_id) {
             running.shutdown();
+            self.copy_engine.unregister_media_client(user_id).await;
             self.prefixes.remove(&user_id);
             self.expiry_cache.remove(&user_id);
             self.hot_cache.remove_user(user_id);
