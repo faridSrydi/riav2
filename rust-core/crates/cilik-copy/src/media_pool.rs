@@ -1,172 +1,642 @@
 use anyhow::{anyhow, Result};
 use dashmap::DashMap;
 use grammers_client::Client;
-use grammers_mtproto::{mtp, transport};
+use grammers_mtproto::{connection, mtp, transport, MsgId, MAX_REQUEST_SIZE};
 use grammers_mtsender::{
-    connect as connect_new_auth, InvocationError, RpcError, Sender, ServerAddr,
+    connect as connect_new_auth, InvocationError, RpcError, ServerAddr,
 };
 use grammers_session::storages::{erase, ErasedSession};
 use grammers_session::types::{DcOption, PeerRef};
 use grammers_session::Session;
-use grammers_tl_types as tl;
+use grammers_tl_types::{self as tl, Deserializable, RemoteCall, Serializable};
 use std::collections::HashSet;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{mpsc, oneshot, Mutex};
-use tokio::task::JoinHandle;
+use tokio::task::AbortHandle;
+use tokio::time::{sleep_until, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 /// Maximum idle time to keep a warm dedicated media socket before closing it.
-/// Because each socket has a live background `sender.step()` loop answering pings & server Fin/Rst,
-/// warm sockets stay healthy across consecutive `.copy` / `.mcopy` commands.
-const MAX_IDLE_SOCKET_AGE: Duration = Duration::from_secs(45);
-/// Maximum cached warm sockets per DC per active userbot.
-const MAX_IDLE_SOCKETS_PER_DC: usize = 6;
+const MAX_IDLE_SOCKET_AGE: Duration = Duration::from_secs(50);
+/// Maximum cached warm sockets per DC per active userbot (allows 6–8 warm sockets ready at 0ms).
+const MAX_IDLE_SOCKETS_PER_DC: usize = 10;
 /// Handshake timeout when establishing a new TCP + MTProto `InitConnection` media socket.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Kernel TCP socket send & receive buffer target (4 MiB -> saturates cross-continent BDP!).
+const TURBO_TCP_BUFFER_BYTES: u32 = 4 * 1024 * 1024;
+/// Maximum simultaneous pipelined MTProto requests queued on a single `DedicatedMediaSocket`.
+const MAX_SOCKET_IN_FLIGHT: usize = 6;
+/// Minimum spacing between brand-new cold TCP handshakes to the same DC IP per user (prevents SYN/429 burst).
+const COLD_DIAL_STAGGER: Duration = Duration::from_millis(35);
+/// Keepalive ping interval & server disconnect delay.
+const PING_DELAY: Duration = Duration::from_secs(55);
+const NO_PING_DISCONNECT: i32 = 75;
+
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_PING_ID: AtomicI64 = AtomicI64::new(0);
+
+fn next_ping_id() -> i64 {
+    let cur = NEXT_PING_ID.load(Ordering::Relaxed);
+    if cur == 0 {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as i64;
+        let _ = NEXT_PING_ID.compare_exchange(0, seed.max(1), Ordering::SeqCst, Ordering::SeqCst);
+    }
+    NEXT_PING_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 pub type GetFileCall = tl::functions::InvokeWithoutUpdates<tl::functions::upload::GetFile>;
 pub type SaveBigPartCall =
     tl::functions::InvokeWithoutUpdates<tl::functions::upload::SaveBigFilePart>;
 pub type SaveSmallPartCall =
     tl::functions::InvokeWithoutUpdates<tl::functions::upload::SaveFilePart>;
-type ExportAuthCall = tl::functions::InvokeWithoutUpdates<tl::functions::auth::ExportAuthorization>;
-type ImportAuthCall = tl::functions::InvokeWithoutUpdates<tl::functions::auth::ImportAuthorization>;
 
-enum MediaDriverCmd {
-    GetFile {
-        req: GetFileCall,
-        tx: oneshot::Sender<std::result::Result<tl::enums::upload::File, InvocationError>>,
-    },
-    SaveBigPart {
-        req: Arc<SaveBigPartCall>,
-        tx: oneshot::Sender<std::result::Result<bool, InvocationError>>,
-    },
-    SaveSmallPart {
-        req: Arc<SaveSmallPartCall>,
-        tx: oneshot::Sender<std::result::Result<bool, InvocationError>>,
-    },
-    ExportAuth {
-        req: ExportAuthCall,
-        tx: oneshot::Sender<
-            std::result::Result<tl::enums::auth::ExportedAuthorization, InvocationError>,
-        >,
-    },
-    ImportAuth {
-        req: ImportAuthCall,
-        tx: oneshot::Sender<std::result::Result<tl::enums::auth::Authorization, InvocationError>>,
-    },
+struct RawRpcCmd {
+    body: Vec<u8>,
+    tx: oneshot::Sender<std::result::Result<Vec<u8>, InvocationError>>,
 }
 
-/// A dedicated single-stream MTProto TCP socket built specifically for high-throughput media chunks
-/// (100% matching Pyrogram's `Session(is_media=True)` architecture in Rust):
-/// - Initialized with `InvokeWithoutUpdates` + `compression_threshold(None)`:
-///   * Zero wasted CPU gzipping incompressible 512 KiB video chunks.
-///   * Telegram's server never routes incoming chat `Updates` to this socket.
-/// - Continuously driven by its own background `sender.step()` task while idle so keepalive pings,
-///   server salts, and server disconnects are handled in real time.
-/// - Strictly 1 in-flight chunk per socket: on any timeout or I/O error, `disconnect()` aborts the
-///   driver task and closes the OS TCP socket immediately (0 zombie queued chunks possible).
+#[derive(Clone, Copy, Debug)]
+struct MsgIdPair {
+    msg_id: MsgId,
+    container_msg_id: MsgId,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReqWireState {
+    NotSerialized,
+    Serialized(MsgIdPair),
+    Sent(MsgIdPair),
+}
+
+struct InFlightReq {
+    body: Vec<u8>,
+    constructor_id: u32,
+    state: ReqWireState,
+    tx: oneshot::Sender<std::result::Result<Vec<u8>, InvocationError>>,
+}
+
+/// Custom Full-Duplex Multiplexed MTProto Driver built directly over `TcpStream` (`TCP_NODELAY = true` +
+/// 4 MiB OS buffers) and `grammers_mtproto::connection::State<transport::Full, mtp::Encrypted>`:
+/// - Supports **true in-socket request pipelining** (multiple `GetFile` or `SaveBigFilePart` requests in
+///   flight concurrently on one TCP connection, eliminating 200ms cross-continent RTT dead-air!).
+/// - Packs concurrent requests into a single MTProto `msg_container` automatically.
+/// - Purges cancelled `NotSerialized` requests before they ever hit the wire.
+/// - Never panics on out-of-order/early `Serialized` responses.
+struct TurboConnDriver {
+    stream: TcpStream,
+    state: connection::State<transport::Full, mtp::Encrypted>,
+    requests: Vec<InFlightReq>,
+    in_flight_gauge: Arc<AtomicUsize>,
+    next_ping: Instant,
+}
+
+impl TurboConnDriver {
+    fn new(
+        stream: TcpStream,
+        mtp: mtp::Encrypted,
+        in_flight_gauge: Arc<AtomicUsize>,
+    ) -> Self {
+        Self {
+            stream,
+            state: connection::State::new(transport::Full::new(), mtp),
+            requests: Vec::with_capacity(MAX_SOCKET_IN_FLIGHT + 2),
+            in_flight_gauge,
+            next_ping: Instant::now() + PING_DELAY,
+        }
+    }
+
+    fn update_gauge(&self) {
+        self.in_flight_gauge
+            .store(self.requests.len(), Ordering::Relaxed);
+    }
+
+    fn enqueue_cmd(&mut self, cmd: RawRpcCmd) {
+        if cmd.body.len() < 4 || cmd.body.len() > MAX_REQUEST_SIZE {
+            let _ = cmd
+                .tx
+                .send(Err(InvocationError::Dropped("invalid request body size")));
+            return;
+        }
+        let cid = u32::from_le_bytes([cmd.body[0], cmd.body[1], cmd.body[2], cmd.body[3]]);
+        self.requests.push(InFlightReq {
+            body: cmd.body,
+            constructor_id: cid,
+            state: ReqWireState::NotSerialized,
+            tx: cmd.tx,
+        });
+        self.update_gauge();
+    }
+
+    fn enqueue_keepalive_ping(&mut self) {
+        let body = tl::functions::PingDelayDisconnect {
+            ping_id: next_ping_id(),
+            disconnect_delay: NO_PING_DISCONNECT,
+        }
+        .to_bytes();
+        let (tx, _rx) = oneshot::channel();
+        self.enqueue_cmd(RawRpcCmd { body, tx });
+        self.next_ping = Instant::now() + PING_DELAY;
+    }
+
+    fn try_fill_write(&mut self) {
+        // Drop any NotSerialized request whose caller already cancelled before wire serialization
+        self.requests
+            .retain(|r| !matches!(r.state, ReqWireState::NotSerialized) || !r.tx.is_closed());
+        self.update_gauge();
+
+        if !self.state.can_buffer_requests() {
+            return;
+        }
+
+        for req in self
+            .requests
+            .iter_mut()
+            .filter(|r| matches!(r.state, ReqWireState::NotSerialized))
+        {
+            if let Some(msg_id) = self.state.buffer_request(&req.body) {
+                req.state = ReqWireState::Serialized(MsgIdPair {
+                    msg_id,
+                    container_msg_id: msg_id,
+                });
+            } else {
+                break;
+            }
+        }
+
+        if let Some(container_msg_id) = self.state.pack_outgoing_buffer() {
+            for req in self.requests.iter_mut() {
+                if let ReqWireState::Serialized(ref mut pair) = req.state {
+                    pair.container_msg_id = container_msg_id;
+                }
+            }
+        }
+    }
+
+    fn on_net_write(&mut self, n: usize) -> std::result::Result<(), InvocationError> {
+        if n == 0 {
+            return Err(InvocationError::Io(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "TCP socket write returned 0 bytes",
+            )));
+        }
+        if self.state.handle_net_write(n) {
+            for req in self.requests.iter_mut() {
+                if let ReqWireState::Serialized(pair) = req.state {
+                    req.state = ReqWireState::Sent(pair);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn on_net_read(&mut self, n: usize) -> std::result::Result<(), InvocationError> {
+        self.state.handle_net_read(n).map_err(InvocationError::Io)?;
+        while let Some(unpacked) = self.state.unpack_next() {
+            let events = unpacked.map_err(InvocationError::Deserialize)?;
+            self.process_mtp_events(events)?;
+        }
+        self.update_gauge();
+        Ok(())
+    }
+
+    fn pop_matching_request(&mut self, msg_id: MsgId) -> Option<InFlightReq> {
+        for i in 0..self.requests.len() {
+            match self.requests[i].state {
+                ReqWireState::Sent(pair) | ReqWireState::Serialized(pair)
+                    if pair.msg_id == msg_id =>
+                {
+                    return Some(self.requests.swap_remove(i));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn process_mtp_events(
+        &mut self,
+        events: Vec<mtp::Deserialization>,
+    ) -> std::result::Result<(), InvocationError> {
+        for ev in events {
+            match ev {
+                mtp::Deserialization::RpcResult(res) => {
+                    if let Some(req) = self.pop_matching_request(res.msg_id) {
+                        let _ = req.tx.send(Ok(res.body));
+                    }
+                }
+                mtp::Deserialization::RpcError(err) => {
+                    if let Some(req) = self.pop_matching_request(err.msg_id) {
+                        let rpc_err =
+                            RpcError::from(err.error).with_caused_by(req.constructor_id);
+                        let _ = req.tx.send(Err(InvocationError::Rpc(rpc_err)));
+                    }
+                }
+                mtp::Deserialization::BadMessage(bad) => {
+                    let mut fatal = false;
+                    for i in (0..self.requests.len()).rev() {
+                        let matched = match self.requests[i].state {
+                            ReqWireState::Sent(pair) | ReqWireState::Serialized(pair) => {
+                                pair.msg_id == bad.msg_id || pair.container_msg_id == bad.msg_id
+                            }
+                            ReqWireState::NotSerialized => false,
+                        };
+                        if matched {
+                            if bad.retryable() {
+                                self.requests[i].state = ReqWireState::NotSerialized;
+                            } else {
+                                if bad.fatal() {
+                                    fatal = true;
+                                }
+                                let req = self.requests.swap_remove(i);
+                                let _ = req.tx.send(Err(InvocationError::Dropped(
+                                    "non-retryable MTProto bad_msg",
+                                )));
+                            }
+                        }
+                    }
+                    if fatal {
+                        return Err(InvocationError::Dropped("fatal MTProto bad_msg"));
+                    }
+                }
+                mtp::Deserialization::Failure(fail) => {
+                    if let Some(req) = self.pop_matching_request(fail.msg_id) {
+                        let _ = req.tx.send(Err(InvocationError::from(fail.error)));
+                    }
+                }
+                mtp::Deserialization::OwnUpdate { .. } | mtp::Deserialization::Update(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn fail_all(&mut self, err_msg: &str) {
+        for req in self.requests.drain(..) {
+            let _ = req.tx.send(Err(InvocationError::Io(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                err_msg.to_string(),
+            ))));
+        }
+        self.update_gauge();
+    }
+
+    async fn invoke_oneshot<R: RemoteCall>(
+        &mut self,
+        request: &R,
+    ) -> std::result::Result<R::Return, InvocationError> {
+        let body = request.to_bytes();
+        let (tx, mut rx) = oneshot::channel();
+        self.enqueue_cmd(RawRpcCmd { body, tx });
+
+        loop {
+            self.try_fill_write();
+            if let Ok(done) = rx.try_recv() {
+                let raw = done?;
+                return R::Return::from_bytes(&raw).map_err(InvocationError::from);
+            }
+
+            let ping_at = self.next_ping;
+            enum OneEvent {
+                Read(io::Result<usize>),
+                Write(io::Result<usize>),
+                Ping,
+            }
+            let ev = {
+                let (mut reader, mut writer) = self.stream.split();
+                let (read_buf, write_buf) = self.state.io_buffers();
+                let has_write = !write_buf.is_empty();
+                tokio::select! {
+                    r = reader.read(read_buf) => OneEvent::Read(r),
+                    w = writer.write(write_buf), if has_write => OneEvent::Write(w),
+                    _ = sleep_until(ping_at) => OneEvent::Ping,
+                }
+            };
+
+            match ev {
+                OneEvent::Read(r) => {
+                    let n = r.map_err(InvocationError::Io)?;
+                    self.on_net_read(n)?;
+                }
+                OneEvent::Write(w) => {
+                    let n = w.map_err(InvocationError::Io)?;
+                    self.on_net_write(n)?;
+                }
+                OneEvent::Ping => {
+                    self.enqueue_keepalive_ping();
+                }
+            }
+
+            if let Ok(done) = rx.try_recv() {
+                let raw = done?;
+                return R::Return::from_bytes(&raw).map_err(InvocationError::from);
+            }
+        }
+    }
+
+    async fn run_multiplexed(mut self, mut cmd_rx: mpsc::UnboundedReceiver<RawRpcCmd>) {
+        enum StepEvent {
+            Read(io::Result<usize>),
+            Write(io::Result<usize>),
+            Ping,
+            Cmd(Option<RawRpcCmd>),
+        }
+
+        loop {
+            self.try_fill_write();
+            let can_accept = self.requests.len() < MAX_SOCKET_IN_FLIGHT;
+            let ping_at = self.next_ping;
+
+            let event = {
+                let (mut reader, mut writer) = self.stream.split();
+                let (read_buf, write_buf) = self.state.io_buffers();
+                let has_write = !write_buf.is_empty();
+
+                tokio::select! {
+                    r = reader.read(read_buf) => StepEvent::Read(r),
+                    w = writer.write(write_buf), if has_write => StepEvent::Write(w),
+                    _ = sleep_until(ping_at) => StepEvent::Ping,
+                    cmd = cmd_rx.recv(), if can_accept => StepEvent::Cmd(cmd),
+                }
+            };
+
+            match event {
+                StepEvent::Read(r) => match r {
+                    Ok(n) => {
+                        if let Err(e) = self.on_net_read(n) {
+                            self.fail_all(&e.to_string());
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        self.fail_all(&e.to_string());
+                        break;
+                    }
+                },
+                StepEvent::Write(w) => match w {
+                    Ok(n) => {
+                        if let Err(e) = self.on_net_write(n) {
+                            self.fail_all(&e.to_string());
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        self.fail_all(&e.to_string());
+                        break;
+                    }
+                },
+                StepEvent::Ping => {
+                    self.enqueue_keepalive_ping();
+                }
+                StepEvent::Cmd(Some(first)) => {
+                    self.enqueue_cmd(first);
+                    // Batch any simultaneously ready pipelined requests into ONE MTProto container!
+                    while self.requests.len() < MAX_SOCKET_IN_FLIGHT {
+                        match cmd_rx.try_recv() {
+                            Ok(more) => self.enqueue_cmd(more),
+                            Err(_) => break,
+                        }
+                    }
+                }
+                StepEvent::Cmd(None) => {
+                    let _ = self.stream.shutdown().await;
+                    self.fail_all("media socket closed");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+struct SocketLifeGuard {
+    abort_handle: AbortHandle,
+}
+
+impl Drop for SocketLifeGuard {
+    fn drop(&mut self) {
+        self.abort_handle.abort();
+    }
+}
+
+/// A cloneable, multiplexed, `TCP_NODELAY` + 4 MiB-window MTProto media socket supporting concurrent
+/// pipelined requests (`upload.getFile` / `upload.saveBigFilePart`) on the same TCP connection.
+#[derive(Clone)]
 pub struct DedicatedMediaSocket {
+    conn_id: u64,
     dc_id: i32,
-    cmd_tx: mpsc::UnboundedSender<MediaDriverCmd>,
-    driver_task: JoinHandle<()>,
+    cmd_tx: mpsc::UnboundedSender<RawRpcCmd>,
+    in_flight: Arc<AtomicUsize>,
+    guard: Arc<SocketLifeGuard>,
 }
 
 impl DedicatedMediaSocket {
+    pub fn conn_id(&self) -> u64 {
+        self.conn_id
+    }
+
     pub fn dc_id(&self) -> i32 {
         self.dc_id
     }
 
     pub fn is_alive(&self) -> bool {
-        !self.cmd_tx.is_closed() && !self.driver_task.is_finished()
+        !self.cmd_tx.is_closed() && !self.guard.abort_handle.is_finished()
+    }
+
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.load(Ordering::Relaxed)
+    }
+
+    pub async fn invoke<R: RemoteCall>(
+        &self,
+        request: &R,
+    ) -> std::result::Result<R::Return, InvocationError> {
+        let body = request.to_bytes();
+        let raw = self.invoke_raw_bytes(body).await?;
+        R::Return::from_bytes(&raw).map_err(InvocationError::from)
+    }
+
+    pub async fn invoke_raw_bytes(
+        &self,
+        body: Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, InvocationError> {
+        if body.len() > MAX_REQUEST_SIZE {
+            return Err(InvocationError::Dropped("request body exceeds MTProto limit"));
+        }
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(RawRpcCmd { body, tx })
+            .map_err(|_| InvocationError::Dropped("media socket driver closed"))?;
+        rx.await
+            .map_err(|_| InvocationError::Dropped("media socket driver exited"))?
     }
 
     pub async fn get_file(
-        &mut self,
+        &self,
         query: tl::functions::upload::GetFile,
     ) -> std::result::Result<tl::enums::upload::File, InvocationError> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(MediaDriverCmd::GetFile {
-                req: tl::functions::InvokeWithoutUpdates { query },
-                tx,
-            })
-            .map_err(|_| InvocationError::Dropped("media socket driver closed"))?;
-        rx.await
-            .map_err(|_| InvocationError::Dropped("media socket driver exited"))?
+        self.invoke(&tl::functions::InvokeWithoutUpdates { query })
+            .await
     }
 
     pub async fn save_big_part(
-        &mut self,
-        req: Arc<SaveBigPartCall>,
+        &self,
+        req: &SaveBigPartCall,
     ) -> std::result::Result<bool, InvocationError> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(MediaDriverCmd::SaveBigPart { req, tx })
-            .map_err(|_| InvocationError::Dropped("media socket driver closed"))?;
-        rx.await
-            .map_err(|_| InvocationError::Dropped("media socket driver exited"))?
+        self.invoke(req).await
     }
 
     pub async fn save_small_part(
-        &mut self,
-        req: Arc<SaveSmallPartCall>,
+        &self,
+        req: &SaveSmallPartCall,
     ) -> std::result::Result<bool, InvocationError> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(MediaDriverCmd::SaveSmallPart { req, tx })
-            .map_err(|_| InvocationError::Dropped("media socket driver closed"))?;
-        rx.await
-            .map_err(|_| InvocationError::Dropped("media socket driver exited"))?
+        self.invoke(req).await
     }
 
     pub async fn export_auth(
-        &mut self,
+        &self,
         dc_id: i32,
     ) -> std::result::Result<tl::enums::auth::ExportedAuthorization, InvocationError> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(MediaDriverCmd::ExportAuth {
-                req: tl::functions::InvokeWithoutUpdates {
-                    query: tl::functions::auth::ExportAuthorization { dc_id },
-                },
-                tx,
-            })
-            .map_err(|_| InvocationError::Dropped("media socket driver closed"))?;
-        rx.await
-            .map_err(|_| InvocationError::Dropped("media socket driver exited"))?
+        self.invoke(&tl::functions::InvokeWithoutUpdates {
+            query: tl::functions::auth::ExportAuthorization { dc_id },
+        })
+        .await
     }
 
     pub async fn import_auth(
-        &mut self,
+        &self,
         id: i64,
         bytes: Vec<u8>,
     ) -> std::result::Result<tl::enums::auth::Authorization, InvocationError> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(MediaDriverCmd::ImportAuth {
-                req: tl::functions::InvokeWithoutUpdates {
-                    query: tl::functions::auth::ImportAuthorization { id, bytes },
-                },
-                tx,
-            })
-            .map_err(|_| InvocationError::Dropped("media socket driver closed"))?;
-        rx.await
-            .map_err(|_| InvocationError::Dropped("media socket driver exited"))?
+        self.invoke(&tl::functions::InvokeWithoutUpdates {
+            query: tl::functions::auth::ImportAuthorization { id, bytes },
+        })
+        .await
     }
 
-    /// Hard-close this media socket immediately (aborts the background `Sender` task, dropping `TcpStream`).
+    /// Hard-close this TCP socket immediately, failing & waking all in-flight pipelined tasks on it.
+    pub fn kill(&self) {
+        self.guard.abort_handle.abort();
+    }
+
     pub async fn disconnect(self) {
-        self.driver_task.abort();
+        self.guard.abort_handle.abort();
     }
 }
 
-impl Drop for DedicatedMediaSocket {
-    fn drop(&mut self) {
-        self.driver_task.abort();
+/// Shared pipelined socket slot allowing 2–3 sibling chunk workers to pipeline concurrently over
+/// ONE `DedicatedMediaSocket`, while serializing reconnects and guaranteeing single-kill cleanup.
+pub struct PipelinedSocketSlot {
+    inner: Mutex<Option<DedicatedMediaSocket>>,
+}
+
+impl Default for PipelinedSocketSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PipelinedSocketSlot {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(None),
+        }
+    }
+
+    /// Obtain a live clone of this slot's `DedicatedMediaSocket` on `target_dc`, connecting or
+    /// switching DCs under the slot mutex so sibling workers never race duplicate handshakes.
+    pub async fn get_or_connect(
+        &self,
+        client: &Client,
+        media_ctx: &MediaClientContext,
+        target_dc: i32,
+        cancel: &CancellationToken,
+    ) -> Result<DedicatedMediaSocket> {
+        let mut guard = tokio::select! {
+            _ = cancel.cancelled() => return Err(anyhow!("Dibatalkan.")),
+            g = self.inner.lock() => g,
+        };
+
+        if let Some(ref existing) = *guard {
+            if existing.is_alive() && existing.dc_id() == target_dc {
+                return Ok(existing.clone());
+            }
+            if let Some(old) = guard.take() {
+                if old.is_alive() && old.in_flight_count() == 0 {
+                    media_ctx.checkin_clean_socket(old).await;
+                } else {
+                    old.kill();
+                }
+            }
+        }
+
+        let fresh = media_ctx.checkout_socket(client, target_dc, cancel).await?;
+        *guard = Some(fresh.clone());
+        Ok(fresh)
+    }
+
+    /// Kill & evict the socket ONLY if its `conn_id` still matches the failing socket (idempotent
+    /// when multiple pipelined workers on the same socket observe a disconnect simultaneously).
+    pub async fn evict_and_kill(&self, failed_conn_id: u64) {
+        let mut guard = self.inner.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|s| s.conn_id() == failed_conn_id)
+        {
+            if let Some(bad) = guard.take() {
+                bad.kill();
+            }
+        }
+    }
+
+    /// Re-authorize a foreign DC on `failed_conn_id` under the slot mutex (so sibling workers wait cleanly).
+    pub async fn reauthorize_if_matches(
+        &self,
+        client: &Client,
+        media_ctx: &MediaClientContext,
+        target_dc: i32,
+        conn_id: u64,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let mut guard = tokio::select! {
+            _ = cancel.cancelled() => return Err(anyhow!("Dibatalkan.")),
+            g = self.inner.lock() => g,
+        };
+        if let Some(ref mut sock) = *guard {
+            if sock.conn_id() == conn_id && sock.is_alive() {
+                if let Err(e) = media_ctx
+                    .reauthorize_foreign_dc(client, target_dc, sock, cancel)
+                    .await
+                {
+                    if let Some(bad) = guard.take() {
+                        bad.kill();
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Return the socket to the warm pool once all sibling workers on this slot have finished.
+    pub async fn finish_and_park(&self, media_ctx: Option<&MediaClientContext>, cancelled: bool) {
+        let mut guard = self.inner.lock().await;
+        if let Some(sock) = guard.take() {
+            if !cancelled && sock.is_alive() {
+                if let Some(mc) = media_ctx {
+                    mc.checkin_clean_socket(sock).await;
+                    return;
+                }
+            }
+            sock.kill();
+        }
     }
 }
 
@@ -181,10 +651,9 @@ pub struct MediaClientContext {
     user_id: i64,
     session: Arc<ErasedSession>,
     api_id: i32,
-    /// Limits each single user account to at most 2 heavy multi-socket transfers at once (queuing the
-    /// rest in order) so back-to-back `.copy` commands never trigger Telegram `429 Too Many Connections`.
-    user_transfer_sem: Arc< tokio::sync::Semaphore >,
+    user_transfer_sem: Arc<tokio::sync::Semaphore>,
     dc_auth_locks: Arc<DashMap<i32, Arc<Mutex<()>>>>,
+    dc_dial_pacers: Arc<DashMap<i32, Arc<Mutex<Instant>>>>,
     authorized_dcs: Arc<Mutex<HashSet<i32>>>,
     idle_sockets: Arc<DashMap<i32, Arc<Mutex<Vec<IdleSocket>>>>>,
     channel_peer_cache: Arc<DashMap<i64, PeerRef>>,
@@ -209,6 +678,7 @@ impl MediaClientContext {
             api_id,
             user_transfer_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             dc_auth_locks: Arc::new(DashMap::new()),
+            dc_dial_pacers: Arc::new(DashMap::new()),
             authorized_dcs: Arc::new(Mutex::new(initial_auth)),
             idle_sockets: Arc::new(DashMap::new()),
             channel_peer_cache: Arc::new(DashMap::new()),
@@ -252,7 +722,7 @@ impl MediaClientContext {
         for bucket in buckets {
             let mut list = bucket.lock().await;
             for item in list.drain(..) {
-                item.socket.disconnect().await;
+                item.socket.kill();
             }
         }
     }
@@ -264,6 +734,30 @@ impl MediaClientContext {
             .clone()
     }
 
+    fn dc_pacer(&self, dc_id: i32) -> Arc<Mutex<Instant>> {
+        self.dc_dial_pacers
+            .entry(dc_id)
+            .or_insert_with(|| Arc::new(Mutex::new(Instant::now() - COLD_DIAL_STAGGER)))
+            .clone()
+    }
+
+    async fn pace_cold_dial(&self, dc_id: i32, cancel: &CancellationToken) -> Result<()> {
+        let pacer = self.dc_pacer(dc_id);
+        let mut next_allowed = tokio::select! {
+            _ = cancel.cancelled() => return Err(anyhow!("Dibatalkan.")),
+            g = pacer.lock() => g,
+        };
+        let now = Instant::now();
+        if *next_allowed > now {
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(anyhow!("Dibatalkan.")),
+                _ = sleep_until(*next_allowed) => {}
+            }
+        }
+        *next_allowed = Instant::now() + COLD_DIAL_STAGGER;
+        Ok(())
+    }
+
     fn idle_bucket(&self, dc_id: i32) -> Arc<Mutex<Vec<IdleSocket>>> {
         self.idle_sockets
             .entry(dc_id)
@@ -271,10 +765,10 @@ impl MediaClientContext {
             .clone()
     }
 
-    /// Return a healthy, completely idle `DedicatedMediaSocket` to the warm pool for reuse.
+    /// Return a healthy, idle `DedicatedMediaSocket` to the warm pool for instant 0ms reuse.
     pub async fn checkin_clean_socket(&self, socket: DedicatedMediaSocket) {
-        if self.closed.is_cancelled() || !socket.is_alive() {
-            socket.disconnect().await;
+        if self.closed.is_cancelled() || !socket.is_alive() || socket.in_flight_count() > 0 {
+            socket.kill();
             return;
         }
         let dc_id = socket.dc_id;
@@ -300,20 +794,20 @@ impl MediaClientContext {
         } else {
             *list = fresh;
             drop(list);
-            socket.disconnect().await;
+            socket.kill();
             for old in expired {
-                old.disconnect().await;
+                old.kill();
             }
             return;
         }
         drop(list);
 
         for old in expired {
-            old.disconnect().await;
+            old.kill();
         }
     }
 
-    /// Obtain a live, `InvokeWithoutUpdates`-initialized, no-gzip `DedicatedMediaSocket` for `requested_dc`.
+    /// Obtain a live `TCP_NODELAY` + 4 MiB-buffer + `InvokeWithoutUpdates` + No-Gzip `DedicatedMediaSocket`.
     pub async fn checkout_socket(
         &self,
         client: &Client,
@@ -330,7 +824,7 @@ impl MediaClientContext {
             home_dc
         };
 
-        // 1. Pop a live warm socket from the idle pool if available
+        // 1. Pop a live warm socket from the idle pool if available (0ms!)
         let bucket = self.idle_bucket(target_dc);
         let mut warm: Option<DedicatedMediaSocket> = None;
         let mut stale: Vec<DedicatedMediaSocket> = Vec::new();
@@ -346,7 +840,7 @@ impl MediaClientContext {
             }
         }
         for old in stale {
-            old.disconnect().await;
+            old.kill();
         }
 
         let mut sock = match warm {
@@ -360,7 +854,7 @@ impl MediaClientContext {
                 .ensure_foreign_dc_authorized(client, target_dc, &mut sock, false, cancel)
                 .await
             {
-                sock.disconnect().await;
+                sock.kill();
                 return Err(e);
             }
         }
@@ -368,8 +862,6 @@ impl MediaClientContext {
         Ok(sock)
     }
 
-    /// Force a fresh `ExportAuthorization` + `ImportAuthorization` onto `target_dc` when Telegram
-    /// reports `401 AUTH_KEY_UNREGISTERED` on a foreign media datacenter.
     pub async fn reauthorize_foreign_dc(
         &self,
         client: &Client,
@@ -385,8 +877,6 @@ impl MediaClientContext {
             .await
     }
 
-    /// Wipe a stale/corrupted foreign DC `auth_key` (never touches `home_dc`) so the next socket
-    /// checkout performs a fresh DH key exchange + authorization import.
     pub async fn invalidate_foreign_dc_key(&self, target_dc: i32) {
         let home_dc = self.home_dc_id();
         if target_dc <= 0 || target_dc == home_dc {
@@ -396,7 +886,7 @@ impl MediaClientContext {
         if let Some(bucket) = self.idle_sockets.get(&target_dc).map(|e| Arc::clone(e.value())) {
             let mut list = bucket.lock().await;
             for item in list.drain(..) {
-                item.socket.disconnect().await;
+                item.socket.kill();
             }
         }
         if let Ok(mut dc_opt) = self.resolve_dc_option(target_dc) {
@@ -429,42 +919,60 @@ impl MediaClientContext {
         let auth_key = dc_opt
             .auth_key
             .ok_or_else(|| anyhow!("Missing auth_key for DC {target_dc}"))?;
-        let addr = ServerAddr::Tcp {
-            address: dc_opt.ipv4.into(),
-        };
+        let socket_addr: SocketAddr = dc_opt.ipv4.into();
 
-        match self
-            .connect_encrypted_no_gzip(target_dc, addr.clone(), auth_key, cancel)
-            .await
-        {
-            Ok(sock) => Ok(sock),
-            Err(ConnectOutcomeErr::AuthKey404) => {
-                warn!(
-                    user_id = self.user_id,
-                    target_dc,
-                    "DC returned transport 404 on media socket — regenerating auth_key"
-                );
-                let lock = self.dc_lock(target_dc);
-                let _guard = tokio::select! {
-                    _ = cancel.cancelled() => return Err(anyhow!("Dibatalkan.")),
-                    g = lock.lock() => g,
-                };
-                self.authorized_dcs.lock().await.remove(&target_dc);
-                let mut refreshed_opt = self.resolve_dc_option(target_dc)?;
-                let fresh_key = if refreshed_opt.auth_key != Some(auth_key)
-                    && refreshed_opt.auth_key.is_some()
-                {
-                    refreshed_opt.auth_key.unwrap()
-                } else {
-                    self.generate_and_store_dc_key(&mut refreshed_opt, cancel)
-                        .await?
-                };
-                self.connect_encrypted_no_gzip(target_dc, addr, fresh_key, cancel)
-                    .await
-                    .map_err(|e| e.into_anyhow())
+        self.pace_cold_dial(target_dc, cancel).await?;
+
+        for rate_retry in 0..3usize {
+            match self
+                .connect_turbo_encrypted(target_dc, socket_addr, auth_key, cancel)
+                .await
+            {
+                Ok(sock) => return Ok(sock),
+                Err(ConnectOutcomeErr::TooManyConnections429) if rate_retry < 2 => {
+                    let wait_ms = 1200 * (rate_retry as u64 + 1);
+                    warn!(
+                        user_id = self.user_id,
+                        target_dc,
+                        wait_ms,
+                        "Telegram transport 429 on media socket dial — backing off cleanly"
+                    );
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(anyhow!("Dibatalkan.")),
+                        _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                    }
+                    continue;
+                }
+                Err(ConnectOutcomeErr::AuthKey404) => {
+                    warn!(
+                        user_id = self.user_id,
+                        target_dc,
+                        "DC returned transport 404 on media socket — regenerating auth_key"
+                    );
+                    let lock = self.dc_lock(target_dc);
+                    let _guard = tokio::select! {
+                        _ = cancel.cancelled() => return Err(anyhow!("Dibatalkan.")),
+                        g = lock.lock() => g,
+                    };
+                    self.authorized_dcs.lock().await.remove(&target_dc);
+                    let mut refreshed_opt = self.resolve_dc_option(target_dc)?;
+                    let fresh_key = if refreshed_opt.auth_key != Some(auth_key)
+                        && refreshed_opt.auth_key.is_some()
+                    {
+                        refreshed_opt.auth_key.unwrap()
+                    } else {
+                        self.generate_and_store_dc_key(&mut refreshed_opt, cancel)
+                            .await?
+                    };
+                    return self
+                        .connect_turbo_encrypted(target_dc, socket_addr, fresh_key, cancel)
+                        .await
+                        .map_err(|e| e.into_anyhow());
+                }
+                Err(e) => return Err(e.into_anyhow()),
             }
-            Err(e) => Err(e.into_anyhow()),
         }
+        Err(anyhow!("Gagal membuka koneksi media ke DC {target_dc} (429)."))
     }
 
     async fn generate_and_store_dc_key(
@@ -500,22 +1008,15 @@ impl MediaClientContext {
         Ok(key)
     }
 
-    async fn connect_encrypted_no_gzip(
+    async fn connect_turbo_encrypted(
         &self,
         dc_id: i32,
-        addr: ServerAddr,
+        addr: SocketAddr,
         auth_key: [u8; 256],
         cancel: &CancellationToken,
     ) -> std::result::Result<DedicatedMediaSocket, ConnectOutcomeErr> {
-        let mtp = mtp::Encrypted::build()
-            .compression_threshold(None)
-            .finish(auth_key);
-
-        let tcp_fut = tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            Sender::connect(transport::Full::new(), mtp, addr),
-        );
-        let mut sender = tokio::select! {
+        let tcp_fut = tokio::time::timeout(CONNECT_TIMEOUT, dial_turbo_tcp_stream(addr));
+        let stream = tokio::select! {
             _ = cancel.cancelled() => return Err(ConnectOutcomeErr::Other(anyhow!("Dibatalkan."))),
             res = tcp_fut => match res {
                 Ok(Ok(s)) => s,
@@ -524,14 +1025,20 @@ impl MediaClientContext {
             }
         };
 
-        // Initialize as a dedicated no-updates media session (`InvokeWithoutUpdates`, identical to Pyrogram `is_media=True`)
+        let mtp = mtp::Encrypted::build()
+            .compression_threshold(None)
+            .finish(auth_key);
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let mut driver = TurboConnDriver::new(stream, mtp, Arc::clone(&in_flight));
+
+        // Synchronize `server_salt`, `time_offset`, & `InvokeWithoutUpdates` media mode before entering pool!
         let init_req = tl::functions::InvokeWithLayer {
             layer: tl::LAYER,
             query: tl::functions::InitConnection {
                 api_id: self.api_id,
-                device_model: "Cilik Media Engine".to_string(),
+                device_model: "Cilik Turbo Media".to_string(),
                 system_version: "Linux 64-bit".to_string(),
-                app_version: "2.1.0".to_string(),
+                app_version: "2.2.0".to_string(),
                 system_lang_code: "en".to_string(),
                 lang_pack: String::new(),
                 lang_code: "en".to_string(),
@@ -543,10 +1050,10 @@ impl MediaClientContext {
             },
         };
 
-        let init_fut = tokio::time::timeout(CONNECT_TIMEOUT, sender.invoke(&init_req));
+        let init_fut = tokio::time::timeout(CONNECT_TIMEOUT, driver.invoke_oneshot(&init_req));
         let init_res = tokio::select! {
             _ = cancel.cancelled() => {
-                let _ = sender.disconnect().await;
+                let _ = driver.stream.shutdown().await;
                 return Err(ConnectOutcomeErr::Other(anyhow!("Dibatalkan.")));
             }
             r = init_fut => r,
@@ -554,84 +1061,41 @@ impl MediaClientContext {
 
         match init_res {
             Ok(Ok(_config)) => {
-                let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<MediaDriverCmd>();
-                let driver_task = tokio::spawn(async move {
-                    loop {
-                        tokio::select! {
-                            step = sender.step() => {
-                                if step.is_err() {
-                                    break;
-                                }
-                            }
-                            maybe_cmd = cmd_rx.recv() => {
-                                match maybe_cmd {
-                                    Some(MediaDriverCmd::GetFile { req, tx }) => {
-                                        let r = sender.invoke(&req).await;
-                                        let failed_io = is_fatal_socket_err(&r);
-                                        let _ = tx.send(r);
-                                        if failed_io {
-                                            break;
-                                        }
-                                    }
-                                    Some(MediaDriverCmd::SaveBigPart { req, tx }) => {
-                                        let r = sender.invoke(&*req).await;
-                                        let failed_io = is_fatal_socket_err(&r);
-                                        let _ = tx.send(r);
-                                        if failed_io {
-                                            break;
-                                        }
-                                    }
-                                    Some(MediaDriverCmd::SaveSmallPart { req, tx }) => {
-                                        let r = sender.invoke(&*req).await;
-                                        let failed_io = is_fatal_socket_err(&r);
-                                        let _ = tx.send(r);
-                                        if failed_io {
-                                            break;
-                                        }
-                                    }
-                                    Some(MediaDriverCmd::ExportAuth { req, tx }) => {
-                                        let r = sender.invoke(&req).await;
-                                        let failed_io = is_fatal_socket_err(&r);
-                                        let _ = tx.send(r);
-                                        if failed_io {
-                                            break;
-                                        }
-                                    }
-                                    Some(MediaDriverCmd::ImportAuth { req, tx }) => {
-                                        let r = sender.invoke(&req).await;
-                                        let failed_io = is_fatal_socket_err(&r);
-                                        let _ = tx.send(r);
-                                        if failed_io {
-                                            break;
-                                        }
-                                    }
-                                    None => {
-                                        let _ = sender.disconnect().await;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<RawRpcCmd>();
+                let join_handle = tokio::spawn(async move {
+                    driver.run_multiplexed(cmd_rx).await;
                 });
+                let abort_handle = join_handle.abort_handle();
                 Ok(DedicatedMediaSocket {
+                    conn_id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
                     dc_id,
                     cmd_tx,
-                    driver_task,
+                    in_flight,
+                    guard: Arc::new(SocketLifeGuard { abort_handle }),
                 })
             }
-            Ok(Err(InvocationError::Transport(transport::Error::BadStatus { status: 404 }))) => {
-                let _ = sender.disconnect().await;
+            Ok(Err(InvocationError::Transport(transport::Error::BadStatus { status: 404 })))
+            | Ok(Err(InvocationError::Deserialize(mtp::DeserializeError::Transport(
+                transport::Error::BadStatus { status: 404 },
+            )))) => {
+                let _ = driver.stream.shutdown().await;
                 Err(ConnectOutcomeErr::AuthKey404)
             }
+            Ok(Err(InvocationError::Transport(transport::Error::BadStatus { status: 429 })))
+            | Ok(Err(InvocationError::Deserialize(mtp::DeserializeError::Transport(
+                transport::Error::BadStatus { status: 429 },
+            )))) => {
+                let _ = driver.stream.shutdown().await;
+                Err(ConnectOutcomeErr::TooManyConnections429)
+            }
             Ok(Err(e)) => {
-                let _ = sender.disconnect().await;
+                let _ = driver.stream.shutdown().await;
                 Err(ConnectOutcomeErr::Other(anyhow!(
                     "InitConnection ke DC {dc_id} gagal: {e}"
                 )))
             }
             Err(_) => {
-                let _ = sender.disconnect().await;
+                let _ = driver.stream.shutdown().await;
                 Err(ConnectOutcomeErr::Other(anyhow!(
                     "Timeout InitConnection ke DC {dc_id}"
                 )))
@@ -686,7 +1150,7 @@ impl MediaClientContext {
                 debug!(
                     user_id = self.user_id,
                     target_dc,
-                    "Imported cross-DC media authorization onto dedicated socket pool"
+                    "Imported cross-DC media authorization onto Turbo socket pool"
                 );
                 Ok(())
             }
@@ -721,7 +1185,7 @@ impl MediaClientContext {
                         warm_home = Some(item.socket);
                         break;
                     } else {
-                        item.socket.disconnect().await;
+                        item.socket.kill();
                     }
                 }
             }
@@ -730,13 +1194,13 @@ impl MediaClientContext {
                 None => self.open_fresh_socket(home_dc, cancel).await,
             };
 
-            let res = if let Ok(mut home_sock) = home_sock_res {
+            let res = if let Ok(home_sock) = home_sock_res {
                 let r =
                     tokio::time::timeout(CONNECT_TIMEOUT, home_sock.export_auth(target_dc)).await;
                 if matches!(r, Ok(Ok(_)) | Ok(Err(InvocationError::Rpc(_)))) {
                     self.checkin_clean_socket(home_sock).await;
                 } else {
-                    home_sock.disconnect().await;
+                    home_sock.kill();
                 }
                 r
             } else {
@@ -807,18 +1271,25 @@ impl MediaClientContext {
     }
 }
 
-fn is_fatal_socket_err<T>(res: &std::result::Result<T, InvocationError>) -> bool {
-    matches!(
-        res,
-        Err(InvocationError::Io(_))
-            | Err(InvocationError::Transport(_))
-            | Err(InvocationError::Deserialize(_))
-            | Err(InvocationError::Dropped(_))
-    )
+/// Opens a `TcpStream` pre-configured with 4 MiB kernel send/receive windows, TCP keepalive, and
+/// **`TCP_NODELAY = true`** (disabling Nagle's algorithm to eliminate 40ms Delayed-ACK stalls).
+async fn dial_turbo_tcp_stream(addr: SocketAddr) -> io::Result<TcpStream> {
+    let sock = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    let _ = sock.set_recv_buffer_size(TURBO_TCP_BUFFER_BYTES);
+    let _ = sock.set_send_buffer_size(TURBO_TCP_BUFFER_BYTES);
+    let _ = sock.set_keepalive(true);
+    let stream = sock.connect(addr).await?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
 }
 
 enum ConnectOutcomeErr {
     AuthKey404,
+    TooManyConnections429,
     Other(anyhow::Error),
 }
 
@@ -826,6 +1297,9 @@ impl ConnectOutcomeErr {
     fn into_anyhow(self) -> anyhow::Error {
         match self {
             Self::AuthKey404 => anyhow!("Transport 404 (auth_key tidak terdaftar di DC)"),
+            Self::TooManyConnections429 => {
+                anyhow!("Transport 429 (terlalu banyak koneksi simultan ke DC)")
+            }
             Self::Other(e) => e,
         }
     }

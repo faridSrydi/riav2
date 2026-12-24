@@ -182,8 +182,23 @@ pub async fn handle_incoming_logger(
             if is_ttl {
                 let dest = resolve_log_destination(mgr, client, owner_uid).await;
                 if let Ok(tmp) = tempfile::Builder::new().suffix(".bin").tempfile() {
-                    if msg.download_media(tmp.path()).await.unwrap_or(false) {
-                        if let Ok(uploaded) = client.upload_file(tmp.path()).await {
+                    let mctx = mgr.copy_engine().media_client(owner_uid);
+                    let dl_ok = cilik_copy::download_message_media_turbo(
+                        mgr.copy_engine(),
+                        client,
+                        mctx.clone(),
+                        None,
+                        msg,
+                        tmp.path(),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if dl_ok {
+                        if let Ok(uploaded) = mgr
+                            .copy_engine()
+                            .upload_local_file_turbo(client, mctx, tmp.path())
+                            .await
+                        {
                             let cap = format!(
                                 "🕵️ <b>Media Timer Diselamatkan!</b>\nDari User ID: <code>{sender_uid}</code>"
                             );

@@ -9,6 +9,7 @@ use grammers_session::types::{PeerAuth, PeerId, PeerRef};
 use grammers_tl_types as tl;
 use rand::Rng;
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -885,39 +886,22 @@ pub async fn execute_copy_message(
     )
     .await?;
 
-    let random_id: i64 = rand::rng().random();
-    let send_req = tl::functions::messages::SendMedia {
-        silent: false,
-        background: false,
-        clear_draft: false,
-        noforwards: false,
-        update_stickersets_order: false,
-        invert_media: false,
-        allow_paid_floodskip: false,
-        peer: dest_peer.into(),
-        reply_to: reply_to_id.map(build_input_reply_to),
-        media: input_media,
-        message: caption,
-        random_id,
-        reply_markup: None,
-        entities: if entities.is_empty() {
+    send_uploaded_media_always_succeed(
+        client,
+        None,
+        dest_peer,
+        reply_to_id,
+        input_media,
+        caption,
+        if entities.is_empty() {
             None
         } else {
             Some(entities)
         },
-        schedule_date: None,
-        schedule_repeat_period: None,
-        send_as: None,
-        quick_reply_shortcut: None,
-        effect: None,
-        allow_paid_stars: None,
-        suggested_post: None,
-    };
-
-    invoke_rpc_resilient(client, None, &send_req)
-        .await
-        .context("messages.SendMedia gagal setelah pipelined upload")?;
-    info!(task_id, "Multi-socket pipelined restricted copy completed");
+    )
+    .await
+    .context("messages.SendMedia gagal setelah pipelined upload")?;
+    info!(task_id, "Turbo pipelined restricted copy completed");
     Ok(())
 }
 
@@ -1105,17 +1089,37 @@ pub async fn execute_copy_media_group(
         .await?;
 
         // Convert uploaded media into reusable server InputMedia via `messages.uploadMedia`
-        let server_media = invoke_rpc_resilient(
+        // (with automatic photo -> document rescue if Telegram rejects extreme photo dimensions!)
+        let server_media = match invoke_rpc_resilient(
             client,
             Some(&parent_cancel),
             &tl::functions::messages::UploadMedia {
                 business_connection_id: None,
                 peer: dest_peer.into(),
-                media: uploaded_media,
+                media: uploaded_media.clone(),
             },
         )
         .await
-        .context("messages.UploadMedia gagal untuk item album")?;
+        {
+            Ok(sm) => sm,
+            Err(err) => {
+                if let Some(doc_fallback) = convert_uploaded_photo_to_doc(&uploaded_media) {
+                    invoke_rpc_resilient(
+                        client,
+                        Some(&parent_cancel),
+                        &tl::functions::messages::UploadMedia {
+                            business_connection_id: None,
+                            peer: dest_peer.into(),
+                            media: doc_fallback,
+                        },
+                    )
+                    .await
+                    .context("messages.UploadMedia fallback gagal untuk item album")?
+                } else {
+                    return Err(err).context("messages.UploadMedia gagal untuk item album");
+                }
+            }
+        };
 
         let reusable_input = match server_media {
             tl::enums::MessageMedia::Photo(mp) => {
@@ -1221,37 +1225,14 @@ pub async fn execute_copy_media_group(
             if parent_cancel.is_cancelled() {
                 return Err(anyhow!("Copy album dibatalkan oleh pengguna."));
             }
-            let rid: i64 = rand::rng().random();
-            invoke_rpc_resilient(
+            send_uploaded_media_always_succeed(
                 client,
                 Some(&parent_cancel),
-                &tl::functions::messages::SendMedia {
-                    silent: false,
-                    background: false,
-                    clear_draft: false,
-                    noforwards: false,
-                    update_stickersets_order: false,
-                    invert_media: false,
-                    allow_paid_floodskip: false,
-                    peer: dest_peer.into(),
-                    reply_to: if i == 0 {
-                        reply_to_id.map(build_input_reply_to)
-                    } else {
-                        None
-                    },
-                    media,
-                    message: caption,
-                    random_id: rid,
-                    reply_markup: None,
-                    entities,
-                    schedule_date: None,
-                    schedule_repeat_period: None,
-                    send_as: None,
-                    quick_reply_shortcut: None,
-                    effect: None,
-                    allow_paid_stars: None,
-                    suggested_post: None,
-                },
+                dest_peer,
+                if i == 0 { reply_to_id } else { None },
+                media,
+                caption,
+                entities,
             )
             .await
             .context("Fallback messages.SendMedia gagal untuk item album")?;
@@ -1326,34 +1307,15 @@ pub async fn execute_copy_story(
 
     let caption = story.caption.unwrap_or_default();
     let entities = story.entities;
-    let random_id: i64 = rand::rng().random();
 
-    invoke_rpc_resilient(
+    send_uploaded_media_always_succeed(
         client,
         None,
-        &tl::functions::messages::SendMedia {
-            silent: false,
-            background: false,
-            clear_draft: false,
-            noforwards: false,
-            update_stickersets_order: false,
-            invert_media: false,
-            allow_paid_floodskip: false,
-            peer: dest_peer.into(),
-            reply_to: reply_to_id.map(build_input_reply_to),
-            media: input_media,
-            message: caption,
-            random_id,
-            reply_markup: None,
-            entities,
-            schedule_date: None,
-            schedule_repeat_period: None,
-            send_as: None,
-            quick_reply_shortcut: None,
-            effect: None,
-            allow_paid_stars: None,
-            suggested_post: None,
-        },
+        dest_peer,
+        reply_to_id,
+        input_media,
+        caption,
+        entities,
     )
     .await
     .context("Gagal mengirim hasil copy Story")?;
@@ -1442,34 +1404,28 @@ async fn build_reuploaded_media(
                 }
             }
 
-            let input_file = engine
-                .stream_reupload_file(
-                    client,
-                    media_ctx.clone(),
-                    task_id,
-                    location,
-                    main_refresher,
-                    dc_id,
-                    size,
-                    file_name,
-                    on_progress,
-                )
-                .await?;
+            // Run main video stream AND thumbnail fetch+upload CONCURRENTLY so thumbnail adds 0ms latency!
+            let thumb_client = client.clone();
+            let thumb_mctx = media_ctx.clone();
+            let thumb_engine = engine.clone();
+            let thumb_task_id = format!("{task_id}-thumb");
+            let custom_photo = custom_thumb_msg
+                .filter(|_| is_video)
+                .and_then(|m| extract_media_from_raw(&m.raw));
 
-            // Optional custom thumbnail (replied photo) OR preserve source video thumbnail.
-            let thumb_input = if let Some(thumb_msg) = custom_thumb_msg.filter(|_| is_video) {
+            let thumb_fut = async move {
                 if let Some(ExtractedMedia::Photo {
                     location: tloc,
                     dc_id: tdc,
                     size: tsz,
                     ..
-                }) = extract_media_from_raw(&thumb_msg.raw)
+                }) = custom_photo
                 {
-                    if tsz <= 512 * 1024 {
-                        engine
+                    if tsz > 0 && tsz <= 512 * 1024 {
+                        thumb_engine
                             .fetch_and_upload_small_file(
-                                client,
-                                media_ctx.as_ref(),
+                                &thumb_client,
+                                thumb_mctx.as_ref(),
                                 tloc,
                                 None,
                                 tdc,
@@ -1479,40 +1435,53 @@ async fn build_reuploaded_media(
                             .await
                             .ok()
                     } else {
-                        engine
+                        thumb_engine
                             .stream_reupload_file(
-                                client,
-                                media_ctx,
-                                &format!("{task_id}-thumb"),
+                                &thumb_client,
+                                thumb_mctx,
+                                &thumb_task_id,
                                 tloc,
                                 None,
                                 tdc,
-                                tsz,
+                                0,
                                 "thumb.jpg".to_string(),
                                 |_| {},
                             )
                             .await
                             .ok()
                     }
+                } else if let Some((tloc, tdc)) = thumb_loc {
+                    thumb_engine
+                        .fetch_and_upload_small_file(
+                            &thumb_client,
+                            thumb_mctx.as_ref(),
+                            tloc,
+                            thumb_refresher,
+                            tdc,
+                            "thumb.jpg".to_string(),
+                            None,
+                        )
+                        .await
+                        .ok()
                 } else {
                     None
                 }
-            } else if let Some((tloc, tdc)) = thumb_loc {
-                engine
-                    .fetch_and_upload_small_file(
-                        client,
-                        media_ctx.as_ref(),
-                        tloc,
-                        thumb_refresher,
-                        tdc,
-                        "thumb.jpg".to_string(),
-                        None,
-                    )
-                    .await
-                    .ok()
-            } else {
-                None
             };
+
+            let main_fut = engine.stream_reupload_file(
+                client,
+                media_ctx,
+                task_id,
+                location,
+                main_refresher,
+                dc_id,
+                size,
+                file_name,
+                on_progress,
+            );
+
+            let (main_res, thumb_input) = tokio::join!(main_fut, thumb_fut);
+            let input_file = main_res?;
 
             Ok(tl::enums::InputMedia::UploadedDocument(
                 tl::types::InputMediaUploadedDocument {
@@ -1550,4 +1519,171 @@ fn build_input_reply_to(reply_to_msg_id: i32) -> tl::enums::InputReplyTo {
         poll_option: None,
         quote_rich: None,
     })
+}
+
+fn convert_uploaded_photo_to_doc(media: &tl::enums::InputMedia) -> Option<tl::enums::InputMedia> {
+    if let tl::enums::InputMedia::UploadedPhoto(p) = media {
+        Some(tl::enums::InputMedia::UploadedDocument(
+            tl::types::InputMediaUploadedDocument {
+                nosound_video: false,
+                force_file: false,
+                spoiler: p.spoiler,
+                file: p.file.clone(),
+                thumb: None,
+                mime_type: "image/jpeg".to_string(),
+                attributes: vec![tl::enums::DocumentAttribute::Filename(
+                    tl::types::DocumentAttributeFilename {
+                        file_name: "photo.jpg".to_string(),
+                    },
+                )],
+                stickers: None,
+                video_cover: None,
+                video_timestamp: None,
+                ttl_seconds: None,
+            },
+        ))
+    } else {
+        None
+    }
+}
+
+/// Multi-stage post-upload `messages.SendMedia` rescue ensuring a 100%-uploaded file is NEVER wasted:
+/// 1) Normal `SendMedia` (with automatic `FLOOD_WAIT` & 5xx/IO retry).
+/// 2) If `REPLY_MESSAGE_ID_INVALID` / `MSG_ID_INVALID` -> strips `reply_to` and retries immediately.
+/// 3) If `MEDIA_CAPTION_TOO_LONG` (e.g. Premium 2048-char caption copied by Non-Premium userbot) ->
+///    sends the uploaded media with empty caption and delivers the full caption right below!
+/// 4) If `ENTITY_*` -> strips malformed/unsupported entities and delivers media with plain caption.
+/// 5) If `PHOTO_INVALID_DIMENSIONS` / `IMAGE_PROCESS_FAILED` -> converts uploaded photo to document
+///    reusing the already-uploaded `InputFile` (0% re-upload!).
+async fn send_uploaded_media_always_succeed(
+    client: &Client,
+    cancel: Option<&CancellationToken>,
+    dest_peer: PeerRef,
+    mut reply_to_id: Option<i32>,
+    mut media: tl::enums::InputMedia,
+    mut caption: String,
+    mut entities: Option<Vec<tl::enums::MessageEntity>>,
+) -> Result<()> {
+    let mut deferred_full_caption: Option<(String, Vec<tl::enums::MessageEntity>)> = None;
+
+    for rescue_step in 0..5usize {
+        let random_id: i64 = rand::rng().random();
+        let req = tl::functions::messages::SendMedia {
+            silent: false,
+            background: false,
+            clear_draft: false,
+            noforwards: false,
+            update_stickersets_order: false,
+            invert_media: false,
+            allow_paid_floodskip: false,
+            peer: dest_peer.into(),
+            reply_to: reply_to_id.map(build_input_reply_to),
+            media: media.clone(),
+            message: caption.clone(),
+            random_id,
+            reply_markup: None,
+            entities: entities.clone(),
+            schedule_date: None,
+            schedule_repeat_period: None,
+            send_as: None,
+            quick_reply_shortcut: None,
+            effect: None,
+            allow_paid_stars: None,
+            suggested_post: None,
+        };
+
+        match invoke_rpc_resilient(client, cancel, &req).await {
+            Ok(_) => {
+                if let Some((full_text, full_ents)) = deferred_full_caption {
+                    let _ = send_text_resilient(
+                        client,
+                        cancel,
+                        dest_peer,
+                        full_text,
+                        full_ents,
+                        None,
+                    )
+                    .await;
+                }
+                return Ok(());
+            }
+            Err(InvocationError::Rpc(rpc_err)) if rescue_step < 4 => {
+                let name = rpc_err.name.as_str();
+                if (name.contains("REPLY_MESSAGE") || name == "MSG_ID_INVALID")
+                    && reply_to_id.is_some()
+                {
+                    warn!("SendMedia reply_to message no longer exists — retrying without reply_to");
+                    reply_to_id = None;
+                    continue;
+                }
+                if name == "MEDIA_CAPTION_TOO_LONG" && !caption.is_empty() {
+                    warn!("SendMedia MEDIA_CAPTION_TOO_LONG — sending media + full caption separately");
+                    deferred_full_caption =
+                        Some((std::mem::take(&mut caption), entities.take().unwrap_or_default()));
+                    continue;
+                }
+                if name.starts_with("ENTITY_") && entities.is_some() {
+                    warn!(error = %name, "SendMedia entity rejected — retrying with plain text caption");
+                    entities = None;
+                    continue;
+                }
+                if (name.contains("PHOTO_") || name == "IMAGE_PROCESS_FAILED")
+                    && convert_uploaded_photo_to_doc(&media).is_some()
+                {
+                    warn!(error = %name, "SendMedia photo dimensions rejected — sending as lossless document");
+                    if let Some(doc_media) = convert_uploaded_photo_to_doc(&media) {
+                        media = doc_media;
+                        continue;
+                    }
+                }
+                return Err(anyhow!("messages.SendMedia ditolak: {rpc_err}"));
+            }
+            Err(e) => return Err(anyhow!("messages.SendMedia gagal: {e}")),
+        }
+    }
+    Err(anyhow!("messages.SendMedia gagal setelah penyelamatan otomatis."))
+}
+
+/// Download any Telegram `Message`'s media to `dst_path` using the Turbo Multi-Socket + Pipelined
+/// engine (`TCP_NODELAY`, 12 concurrent download streams, mid-stream `file_reference` refresh),
+/// falling back cleanly to `msg.download_media(dst_path)` for non-standard media types.
+pub async fn download_message_media_turbo(
+    engine: &CopyEngine,
+    client: &Client,
+    media_ctx: Option<MediaClientContext>,
+    source_peer: Option<PeerRef>,
+    msg: &Message,
+    dst_path: &Path,
+) -> Result<bool> {
+    if let Some(extracted) = extract_media_from_raw(&msg.raw) {
+        let refresher = source_peer
+            .map(|pref| make_message_location_refresher(client, pref, msg.id(), false));
+        let (loc, dc_id, size) = match extracted {
+            ExtractedMedia::Photo {
+                location, dc_id, ..
+            } => (location, dc_id, 0u64),
+            ExtractedMedia::Document {
+                location,
+                dc_id,
+                size,
+                ..
+            } => (location, dc_id, size),
+        };
+        match engine
+            .download_location_to_path_turbo(client, media_ctx, loc, refresher, dc_id, size, dst_path)
+            .await
+        {
+            Ok(()) => return Ok(true),
+            Err(e) => {
+                warn!(
+                    msg_id = msg.id(),
+                    error = %e,
+                    "Turbo media download failed — trying msg.download_media fallback"
+                );
+            }
+        }
+    }
+    msg.download_media(dst_path)
+        .await
+        .map_err(|e| anyhow!("Gagal mengunduh media: {e}"))
 }

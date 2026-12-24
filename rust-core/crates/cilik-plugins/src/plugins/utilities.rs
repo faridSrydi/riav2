@@ -300,7 +300,7 @@ pub async fn cmd_qrgen(ctx: &CommandContext<'_>) {
         return;
     };
 
-    match ctx.client.upload_file(tmp_file.path()).await {
+    match ctx.upload_file_fast(tmp_file.path()).await {
         Ok(uploaded) => {
             let _ = ctx
                 .client

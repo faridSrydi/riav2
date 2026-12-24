@@ -26,6 +26,7 @@ fn inspect_media_byte_size(msg: &Message) -> Option<u64> {
 }
 
 async fn download_replied_media(
+    ctx: &CommandContext<'_>,
     msg: &Message,
     suffix: &str,
     max_bytes: u64,
@@ -40,9 +41,12 @@ async fn download_replied_media(
         }
     }
     let tmp = tempfile::Builder::new().suffix(suffix).tempfile()?;
-    let downloaded = tokio::time::timeout(Duration::from_secs(120), msg.download_media(tmp.path()))
-        .await
-        .map_err(|_| anyhow::anyhow!("Unduh media timeout (>120 detik)"))??;
+    let downloaded = tokio::time::timeout(
+        Duration::from_secs(180),
+        ctx.download_msg_media_fast(msg, tmp.path()),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("Unduh media timeout (>180 detik)"))??;
     if !downloaded {
         anyhow::bail!("Pesan tidak mengandung media yang dapat diunduh");
     }
@@ -111,7 +115,7 @@ pub async fn cmd_togif(ctx: &CommandContext<'_>) {
         return;
     };
 
-    let src = match download_replied_media(&rep, ".mp4", MAX_FFMPEG_INPUT_BYTES).await {
+    let src = match download_replied_media(ctx, &rep, ".mp4", MAX_FFMPEG_INPUT_BYTES).await {
         Ok(f) => f,
         Err(e) => {
             let _ = status.edit(InputMessage::new().html(format!("❌ <code>{}</code>", escape_html(&e.to_string())))).await;
@@ -143,7 +147,7 @@ pub async fn cmd_togif(ctx: &CommandContext<'_>) {
         return;
     }
 
-    match ctx.client.upload_file(dst.path()).await {
+    match ctx.upload_file_fast(dst.path()).await {
         Ok(uploaded) => {
             if let Err(e) = ctx
                 .client
@@ -184,7 +188,7 @@ pub async fn cmd_tomp3(ctx: &CommandContext<'_>) {
     let Ok(status) = ctx.msg.reply(InputMessage::new().html("🎵 <code>Mengonversi ke MP3...</code>")).await else {
         return;
     };
-    let src = match download_replied_media(&rep, ".bin", MAX_FFMPEG_INPUT_BYTES).await {
+    let src = match download_replied_media(ctx, &rep, ".bin", MAX_FFMPEG_INPUT_BYTES).await {
         Ok(f) => f,
         Err(e) => {
             let _ = status.edit(InputMessage::new().html(format!("❌ <code>{}</code>", escape_html(&e.to_string())))).await;
@@ -210,7 +214,7 @@ pub async fn cmd_tomp3(ctx: &CommandContext<'_>) {
         let _ = status.edit(InputMessage::new().html(format!("❌ <code>{}</code>", escape_html(&e.to_string())))).await;
         return;
     }
-    match ctx.client.upload_file(dst.path()).await {
+    match ctx.upload_file_fast(dst.path()).await {
         Ok(uploaded) => {
             if let Err(e) = ctx
                 .client
@@ -246,7 +250,7 @@ pub async fn cmd_toogg(ctx: &CommandContext<'_>) {
     let Ok(status) = ctx.msg.reply(InputMessage::new().html("🎙️ <code>Mengonversi ke Voice Note...</code>")).await else {
         return;
     };
-    let src = match download_replied_media(&rep, ".bin", MAX_FFMPEG_INPUT_BYTES).await {
+    let src = match download_replied_media(ctx, &rep, ".bin", MAX_FFMPEG_INPUT_BYTES).await {
         Ok(f) => f,
         Err(e) => {
             let _ = status.edit(InputMessage::new().html(format!("❌ <code>{}</code>", escape_html(&e.to_string())))).await;
@@ -272,7 +276,7 @@ pub async fn cmd_toogg(ctx: &CommandContext<'_>) {
         let _ = status.edit(InputMessage::new().html(format!("❌ <code>{}</code>", escape_html(&e.to_string())))).await;
         return;
     }
-    match ctx.client.upload_file(dst.path()).await {
+    match ctx.upload_file_fast(dst.path()).await {
         Ok(uploaded) => {
             if let Err(e) = ctx
                 .client
@@ -307,7 +311,7 @@ pub async fn cmd_tosticker(ctx: &CommandContext<'_>) {
     let Some(chat) = ctx.current_peer_ref().await else {
         return;
     };
-    let src = match download_replied_media(&rep, ".png", MAX_IMAGE_API_BYTES).await {
+    let src = match download_replied_media(ctx, &rep, ".png", MAX_IMAGE_API_BYTES).await {
         Ok(f) => f,
         Err(e) => {
             ctx.reply_html(format!("❌ <code>{}</code>", escape_html(&e.to_string()))).await;
@@ -330,7 +334,7 @@ pub async fn cmd_tosticker(ctx: &CommandContext<'_>) {
         ctx.reply_html(format!("❌ <code>{}</code>", escape_html(&e.to_string()))).await;
         return;
     }
-    match ctx.client.upload_file(dst.path()).await {
+    match ctx.upload_file_fast(dst.path()).await {
         Ok(uploaded) => {
             let _ = ctx
                 .client
@@ -357,7 +361,7 @@ pub async fn cmd_toimg(ctx: &CommandContext<'_>) {
     let Ok(status) = ctx.msg.reply(InputMessage::new().html("🖼️ <code>Mengonversi stiker ke gambar...</code>")).await else {
         return;
     };
-    let src = match download_replied_media(&rep, ".webp", MAX_IMAGE_API_BYTES).await {
+    let src = match download_replied_media(ctx, &rep, ".webp", MAX_IMAGE_API_BYTES).await {
         Ok(f) => f,
         Err(e) => {
             let _ = status.edit(InputMessage::new().html(format!("❌ <code>{}</code>", escape_html(&e.to_string())))).await;
@@ -380,7 +384,7 @@ pub async fn cmd_toimg(ctx: &CommandContext<'_>) {
         let _ = status.edit(InputMessage::new().html(format!("❌ <code>{}</code>", escape_html(&e.to_string())))).await;
         return;
     }
-    match ctx.client.upload_file(dst.path()).await {
+    match ctx.upload_file_fast(dst.path()).await {
         Ok(uploaded) => {
             if let Err(e) = ctx
                 .client
@@ -414,7 +418,7 @@ pub async fn cmd_kang(ctx: &CommandContext<'_>) {
         return;
     };
 
-    let src = match download_replied_media(&rep, ".bin", MAX_IMAGE_API_BYTES).await {
+    let src = match download_replied_media(ctx, &rep, ".bin", MAX_IMAGE_API_BYTES).await {
         Ok(f) => f,
         Err(e) => {
             let _ = status.edit(InputMessage::new().html(format!("❌ <code>{}</code>", escape_html(&e.to_string())))).await;
@@ -480,7 +484,7 @@ pub async fn cmd_kang(ctx: &CommandContext<'_>) {
         .await
         .is_ok();
 
-    let Ok(uploaded) = ctx.client.upload_file(dst.path()).await else {
+    let Ok(uploaded) = ctx.upload_file_fast(dst.path()).await else {
         let _ = status.edit(InputMessage::new().html("❌ Gagal upload stiker.")).await;
         return;
     };
@@ -560,7 +564,7 @@ pub async fn cmd_tiny(ctx: &CommandContext<'_>) {
     let Some(chat) = ctx.current_peer_ref().await else {
         return;
     };
-    let src = match download_replied_media(&rep, ".webp", MAX_IMAGE_API_BYTES).await {
+    let src = match download_replied_media(ctx, &rep, ".webp", MAX_IMAGE_API_BYTES).await {
         Ok(f) => f,
         Err(e) => {
             ctx.reply_html(format!("❌ <code>{}</code>", escape_html(&e.to_string()))).await;
@@ -583,7 +587,7 @@ pub async fn cmd_tiny(ctx: &CommandContext<'_>) {
         ctx.reply_html(format!("❌ <code>{}</code>", escape_html(&e.to_string()))).await;
         return;
     }
-    match ctx.client.upload_file(dst.path()).await {
+    match ctx.upload_file_fast(dst.path()).await {
         Ok(uploaded) => {
             let _ = ctx
                 .client
@@ -612,7 +616,7 @@ pub async fn cmd_mmf(ctx: &CommandContext<'_>) {
     let Some(chat) = ctx.current_peer_ref().await else {
         return;
     };
-    let src = match download_replied_media(&rep, ".png", MAX_IMAGE_API_BYTES).await {
+    let src = match download_replied_media(ctx, &rep, ".png", MAX_IMAGE_API_BYTES).await {
         Ok(f) => f,
         Err(e) => {
             ctx.reply_html(format!("❌ <code>{}</code>", escape_html(&e.to_string()))).await;
@@ -661,7 +665,7 @@ pub async fn cmd_mmf(ctx: &CommandContext<'_>) {
         ctx.reply_html(format!("❌ Gagal memify: <code>{}</code>", escape_html(&e.to_string()))).await;
         return;
     }
-    match ctx.client.upload_file(dst.path()).await {
+    match ctx.upload_file_fast(dst.path()).await {
         Ok(uploaded) => {
             let _ = ctx
                 .client
@@ -720,7 +724,7 @@ pub async fn cmd_stt(ctx: &CommandContext<'_>) {
         .await;
         return;
     }
-    match ctx.client.upload_file(dst.path()).await {
+    match ctx.upload_file_fast(dst.path()).await {
         Ok(uploaded) => {
             let _ = ctx
                 .client
@@ -872,7 +876,7 @@ pub async fn cmd_quotly(ctx: &CommandContext<'_>) {
         let _ = f.write_all(&bytes).await;
         let _ = f.flush().await;
     }
-    match ctx.client.upload_file(tmp.path()).await {
+    match ctx.upload_file_fast(tmp.path()).await {
         Ok(uploaded) => {
             let _ = ctx
                 .client
@@ -941,7 +945,7 @@ pub async fn cmd_carbon(ctx: &CommandContext<'_>) {
         let _ = f.write_all(&bytes).await;
         let _ = f.flush().await;
     }
-    match ctx.client.upload_file(tmp.path()).await {
+    match ctx.upload_file_fast(tmp.path()).await {
         Ok(uploaded) => {
             if let Err(e) = ctx
                 .client
@@ -988,7 +992,7 @@ pub async fn cmd_rmbg(ctx: &CommandContext<'_>) {
     let Ok(status) = ctx.msg.reply(InputMessage::new().html("✂️ <code>Menghapus background...</code>")).await else {
         return;
     };
-    let src = match download_replied_media(&rep, ".jpg", MAX_IMAGE_API_BYTES).await {
+    let src = match download_replied_media(ctx, &rep, ".jpg", MAX_IMAGE_API_BYTES).await {
         Ok(f) => f,
         Err(e) => {
             let _ = status.edit(InputMessage::new().html(format!("❌ <code>{}</code>", escape_html(&e.to_string())))).await;
@@ -1037,7 +1041,7 @@ pub async fn cmd_rmbg(ctx: &CommandContext<'_>) {
         let _ = f.write_all(&png_bytes).await;
         let _ = f.flush().await;
     }
-    match ctx.client.upload_file(dst.path()).await {
+    match ctx.upload_file_fast(dst.path()).await {
         Ok(uploaded) => {
             if let Err(e) = ctx
                 .client
@@ -1076,7 +1080,7 @@ pub async fn cmd_ocr(ctx: &CommandContext<'_>) {
     let Ok(status) = ctx.msg.reply(InputMessage::new().html("🔍 <code>Membaca teks OCR...</code>")).await else {
         return;
     };
-    let src = match download_replied_media(&rep, ".png", MAX_IMAGE_API_BYTES).await {
+    let src = match download_replied_media(ctx, &rep, ".png", MAX_IMAGE_API_BYTES).await {
         Ok(f) => f,
         Err(e) => {
             let _ = status.edit(InputMessage::new().html(format!("❌ <code>{}</code>", escape_html(&e.to_string())))).await;
@@ -1130,7 +1134,7 @@ pub async fn cmd_qrread(ctx: &CommandContext<'_>) {
     let Ok(status) = ctx.msg.reply(InputMessage::new().html("🔍 <code>Membaca QR Code...</code>")).await else {
         return;
     };
-    let src = match download_replied_media(&rep, ".png", MAX_IMAGE_API_BYTES).await {
+    let src = match download_replied_media(ctx, &rep, ".png", MAX_IMAGE_API_BYTES).await {
         Ok(f) => f,
         Err(e) => {
             let _ = status.edit(InputMessage::new().html(format!("❌ <code>{}</code>", escape_html(&e.to_string())))).await;
@@ -1234,7 +1238,7 @@ pub async fn cmd_write(ctx: &CommandContext<'_>) {
         return;
     }
 
-    match ctx.client.upload_file(dst.path()).await {
+    match ctx.upload_file_fast(dst.path()).await {
         Ok(uploaded) => {
             if let Err(e) = ctx
                 .client
@@ -1294,7 +1298,7 @@ pub async fn cmd_bon(ctx: &CommandContext<'_>) {
         let _ = status.edit(InputMessage::new().html(format!("❌ Gagal membuat nota: <code>{}</code>", escape_html(&e.to_string())))).await;
         return;
     }
-    match ctx.client.upload_file(dst.path()).await {
+    match ctx.upload_file_fast(dst.path()).await {
         Ok(uploaded) => {
             if let Err(e) = ctx.client.send_message(chat, InputMessage::new().photo(uploaded)).await {
                 let _ = status.edit(InputMessage::new().html(format!("❌ Gagal kirim nota: <code>{}</code>", escape_html(&e.to_string())))).await;
@@ -1605,7 +1609,7 @@ pub async fn upload_message_media_to_link(ctx: &CommandContext<'_>, target: &Mes
         .map(|(_, ext)| format!(".{ext}"))
         .unwrap_or_else(|| ".bin".to_string());
 
-    let src = match download_replied_media(target, &suffix, MAX_TOLINK_BYTES).await {
+    let src = match download_replied_media(ctx, target, &suffix, MAX_TOLINK_BYTES).await {
         Ok(f) => f,
         Err(e) => {
             edit_or_reply(format!("❌ <code>{}</code>", escape_html(&e.to_string()))).await;
@@ -1673,7 +1677,7 @@ pub async fn cmd_totext(ctx: &CommandContext<'_>) {
     let Ok(status) = ctx.msg.reply(InputMessage::new().html("🎙️ <code>Mengonversi suara ke teks...</code>")).await else {
         return;
     };
-    let src = match download_replied_media(&rep, ".ogg", MAX_FFMPEG_INPUT_BYTES).await {
+    let src = match download_replied_media(ctx, &rep, ".ogg", MAX_FFMPEG_INPUT_BYTES).await {
         Ok(f) => f,
         Err(e) => {
             let _ = status.edit(InputMessage::new().html(format!("❌ <code>{}</code>", escape_html(&e.to_string())))).await;

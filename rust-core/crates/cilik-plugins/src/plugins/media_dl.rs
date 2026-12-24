@@ -972,6 +972,8 @@ pub async fn download_via_yt_dlp(
     cmd.args([
         "--no-playlist",
         "--no-warnings",
+        "--concurrent-fragments",
+        "8",
         "--max-filesize",
         &format!("{max_mb}M"),
         "-o",
@@ -1640,7 +1642,7 @@ async fn upload_local_files_to_chat(
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let Ok(uploaded) = ctx.client.upload_file(path).await else {
+        let Ok(uploaded) = ctx.upload_file_fast(path).await else {
             continue;
         };
         let cap = if sent == 0 { caption_html } else { "" };
@@ -1775,7 +1777,7 @@ pub async fn cmd_dl(ctx: &CommandContext<'_>) {
                 download_url_to_temp_with_ua(http, vid_url, "mp4", MAX_VIDEO_DL_BYTES, Some(CHROME_UA))
                     .await
             {
-                if let Ok(uploaded) = ctx.client.upload_file(tmp.path()).await {
+                if let Ok(uploaded) = ctx.upload_file_fast(tmp.path()).await {
                     let cap = if sent == 0 {
                         if extracted.title.is_empty() {
                             String::new()
@@ -1817,7 +1819,7 @@ pub async fn cmd_dl(ctx: &CommandContext<'_>) {
                 download_url_to_temp_with_ua(http, img_url, "jpg", MAX_IMAGE_DL_BYTES, Some(CHROME_UA))
                     .await
             {
-                if let Ok(uploaded) = ctx.client.upload_file(tmp.path()).await {
+                if let Ok(uploaded) = ctx.upload_file_fast(tmp.path()).await {
                     let mut m = InputMessage::new().photo(uploaded);
                     if sent == 0 && !extracted.title.is_empty() {
                         m = m.html(format!("🖼️ <b>{}</b>", escape_html(&extracted.title)));
@@ -1861,7 +1863,7 @@ pub async fn cmd_dl(ctx: &CommandContext<'_>) {
             download_url_to_temp_with_ua(http, aud_url, "mp3", MAX_VIDEO_DL_BYTES, Some(CHROME_UA))
                 .await
         {
-            if let Ok(uploaded) = ctx.client.upload_file(tmp.path()).await {
+            if let Ok(uploaded) = ctx.upload_file_fast(tmp.path()).await {
                 if ctx
                     .client
                     .send_message(chat, InputMessage::new().document(uploaded))
@@ -1896,7 +1898,7 @@ pub async fn cmd_dl(ctx: &CommandContext<'_>) {
                     )
                     .await
                     {
-                        if let Ok(uploaded) = ctx.client.upload_file(tmp.path()).await {
+                        if let Ok(uploaded) = ctx.upload_file_fast(tmp.path()).await {
                             if ctx
                                 .client
                                 .send_message(chat, InputMessage::new().photo(uploaded))
@@ -1983,7 +1985,7 @@ pub async fn cmd_pic(ctx: &CommandContext<'_>) {
             Err(e) => Err(e),
         };
         if let Ok(tmp) = tmp_res {
-            if let Ok(uploaded) = ctx.client.upload_file(tmp.path()).await {
+            if let Ok(uploaded) = ctx.upload_file_fast(tmp.path()).await {
                 if ctx
                     .client
                     .send_message(chat, InputMessage::new().photo(uploaded))
@@ -2073,7 +2075,7 @@ pub async fn cmd_youtube(ctx: &CommandContext<'_>, audio_only: bool) {
                 {
                     Ok(raw_tmp) => match transcode_audio_to_mp3(ctx, raw_tmp.path()).await {
                         Ok(mp3_tmp) => {
-                            if let Ok(uploaded) = ctx.client.upload_file(mp3_tmp.path()).await {
+                            if let Ok(uploaded) = ctx.upload_file_fast(mp3_tmp.path()).await {
                                 if ctx
                                     .client
                                     .send_message(
@@ -2113,7 +2115,7 @@ pub async fn cmd_youtube(ctx: &CommandContext<'_>, audio_only: bool) {
             .await
             {
                 Ok(tmp) => {
-                    if let Ok(uploaded) = ctx.client.upload_file(tmp.path()).await {
+                    if let Ok(uploaded) = ctx.upload_file_fast(tmp.path()).await {
                         if ctx
                             .client
                             .send_message(

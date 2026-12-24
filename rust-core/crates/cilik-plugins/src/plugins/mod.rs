@@ -230,6 +230,39 @@ impl<'a> CommandContext<'a> {
         self.reply_html(html_str).await;
     }
 
+    /// Upload a local file to Telegram using the Turbo Multi-Socket + Pipelined Media Pool
+    /// (`TCP_NODELAY = true`, 4 MiB buffers, 12 concurrent upload streams, No-Gzip, 10x retry).
+    pub async fn upload_file_fast(
+        &self,
+        path: impl AsRef<std::path::Path>,
+    ) -> anyhow::Result<grammers_client::media::Uploaded> {
+        let mctx = self.mgr.copy_engine().media_client(self.user_id);
+        self.mgr
+            .copy_engine()
+            .upload_local_file_turbo(self.client, mctx, path.as_ref())
+            .await
+    }
+
+    /// Download any Telegram `Message` media to `dst_path` using the Turbo Multi-Socket + Pipelined
+    /// Media Pool (`TCP_NODELAY = true`, 12 concurrent download streams, auto `file_reference` refresh).
+    pub async fn download_msg_media_fast(
+        &self,
+        msg: &Message,
+        dst_path: impl AsRef<std::path::Path>,
+    ) -> anyhow::Result<bool> {
+        let mctx = self.mgr.copy_engine().media_client(self.user_id);
+        let peer = self.current_peer_ref().await;
+        cilik_copy::download_message_media_turbo(
+            self.mgr.copy_engine(),
+            self.client,
+            mctx,
+            peer,
+            msg,
+            dst_path.as_ref(),
+        )
+        .await
+    }
+
     /// Return the byte offset inside `self.msg.text()` where the arguments after `skip_tokens`
     /// whitespace-separated argument tokens begin (preserving exact UTF-16 alignment for entities
     /// and preserving newlines inside the remaining body).
